@@ -8,7 +8,7 @@
 // The same server code runs inside the desktop app (electron/main.mjs).
 import { join } from 'node:path';
 import { createProxyServer, listen } from './lib.mjs';
-import { handleGateway } from './gateway/index.mjs';
+import { closeGateway, handleGateway } from './gateway/index.mjs';
 
 const PORT = Number(process.env.PORT || 8080);
 const DEFAULT_TARGET = (process.env.BANGDB_URL || 'http://127.0.0.1:18080').replace(/\/+$/, '');
@@ -22,3 +22,16 @@ listen(server, PORT).then((port) => {
   console.log(`Proxying /bangdb/* -> ${DEFAULT_TARGET}`);
   console.log(`Database gateway on /gw/*${process.env.GATEWAY_TOKEN ? ' (token required)' : " — no GATEWAY_TOKEN: only this machine's own pages are served; set GATEWAY_TOKEN for phones and other PCs"}`);
 });
+
+// `docker stop` / Ctrl+C: close the database connections instead of waiting to be killed
+let stopping = false;
+for (const sig of ['SIGTERM', 'SIGINT']) {
+  process.on(sig, () => {
+    if (stopping) process.exit(1);
+    stopping = true;
+    setTimeout(() => process.exit(0), 3000).unref();
+    server.close();
+    server.closeIdleConnections();
+    closeGateway().finally(() => process.exit(0));
+  });
+}
