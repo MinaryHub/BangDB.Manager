@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { bindParams, decodeArg, encodeValue, returnsRows, splitStatements } from './params.mjs';
+import { batchChangesSession, bindParams, changesSession, decodeArg, encodeValue, returnsRows, splitStatements } from './params.mjs';
 import { affinityOf, checkSqliteStatement, identityGroups, sqlitePath, sqliteRoot } from './sql.mjs';
 import { parseInfo } from './redis.mjs';
 
@@ -7,6 +7,7 @@ describe('bindParams', () => {
   it('numbers ? for PostgreSQL and SQL Server, keeps MySQL positional', () => {
     expect(bindParams('SELECT * FROM t WHERE a = ? AND b = ?', [1, 'x'], 'pg')).toEqual({ sql: 'SELECT * FROM t WHERE a = $1 AND b = $2', args: [1, 'x'] });
     expect(bindParams('SELECT * FROM t WHERE a = ? AND b = ?', [1, 'x'], 'mssql')).toEqual({ sql: 'SELECT * FROM t WHERE a = @p1 AND b = @p2', args: [1, 'x'] });
+    expect(bindParams('UPDATE t SET b = ?, c = ?', [null, 2], 'mssql')).toEqual({ sql: 'UPDATE t SET b = NULL, c = @p1', args: [2] });
     expect(bindParams('SELECT ?', [1], 'mysql')).toEqual({ sql: 'SELECT ?', args: [1] });
   });
   it('?N reuses a slot (pg) or repeats the value (mysql)', () => {
@@ -18,6 +19,9 @@ describe('bindParams', () => {
     expect(bindParams('SELECT [a?] , ?', [1], 'mssql').sql).toBe('SELECT [a?] , @p1');
     expect(bindParams('DO $$ BEGIN PERFORM ?; END $$; SELECT ?', [5], 'pg').sql).toBe('DO $$ BEGIN PERFORM ?; END $$; SELECT $1');
   });
+  it('MySQL: # comments, "strings" and backslashes hide a ?; values can be written in place', () => {
+    expect(bindParams("SELECT ? # what?\n, \"?\", 'it\\'s ?'", [1], 'mysql', (v) => `<${v}>`)).toEqual({ sql: "SELECT <1> # what?\n, \"?\", 'it\\'s ?'", args: [] });
+  });
   it('no args leaves the SQL alone', () => {
     expect(bindParams('SELECT 1 WHERE a = ?', undefined, 'pg')).toEqual({ sql: 'SELECT 1 WHERE a = ?', args: [] });
   });
@@ -25,9 +29,16 @@ describe('bindParams', () => {
 
 describe('statements and values', () => {
   it('splits scripts with $$ bodies, quotes and comments', () => {
-    expect(splitStatements("CREATE FUNCTION f() RETURNS int AS $$ SELECT 1; $$ LANGUAGE sql; SELECT 'a;b'; -- x;\nSELECT 2")).toEqual([
+    expect(splitStatements("CREATE FUNCTION f() RETURNS int AS $$ SELECT 1; $$ LANGUAGE sql; SELECT 'a;b'; -- x;\nSELECT 2", 'postgres')).toEqual([
       'CREATE FUNCTION f() RETURNS int AS $$ SELECT 1; $$ LANGUAGE sql', "SELECT 'a;b'", 'SELECT 2'
     ]);
+  });
+  it('knows what must not be left behind on a shared connection', () => {
+    expect(['SET search_path = x', 'BEGIN', 'RESET ALL'].every((q) => changesSession(q, 'postgres'))).toBe(true);
+    expect(['SET LOCAL a = 1', 'SELECT 1', 'UPDATE t SET a = 1'].some((q) => changesSession(q, 'postgres'))).toBe(false);
+    expect(['USE other', 'SET @a = 1', '/*!40101 SET NAMES utf8 */'].every((q) => changesSession(q, 'mysql'))).toBe(true);
+    expect(['SET NOCOUNT ON', 'USE [other]', 'BEGIN TRANSACTION'].every(batchChangesSession)).toBe(true);
+    expect(batchChangesSession('UPDATE t SET a = 1; SELECT 1')).toBe(false);
   });
   it('detects row-returning statements', () => {
     expect(returnsRows('  -- c\n  select 1')).toBe(true);
@@ -38,6 +49,7 @@ describe('statements and values', () => {
     expect(encodeValue(Buffer.from('AB'))).toEqual({ blob: 'QUI=' });
     expect(encodeValue(12n)).toBe(12);
     expect(encodeValue(2n ** 60n)).toBe('1152921504606846976');
+    expect(encodeValue(NaN)).toBe('NaN');
     expect(encodeValue(new Date('2026-01-02T03:04:05Z'))).toBe('2026-01-02 03:04:05Z');
     expect(decodeArg({ blob: 'QUI=' })).toEqual(Buffer.from('AB'));
   });

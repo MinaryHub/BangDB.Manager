@@ -1,13 +1,17 @@
 // Redis adapter: key browsing (SCAN), typed reads, raw commands and
 // MULTI transactions. Edits are plain Redis commands built by the app.
 const PREVIEW = 1000;
+/** Longest string value sent to the app, in bytes. */
+const MAX_STRING = 1 << 20;
 
 export async function redis(conn) {
   const { createClient } = await import('redis');
+  // no reconnecting in the background: index.mjs opens a new client when this one is no longer alive
+  const socket = { connectTimeout: 8000, reconnectStrategy: false };
   const client = conn.uri
-    ? createClient({ url: conn.uri })
+    ? createClient({ url: withDatabase(conn.uri, conn.database), socket })
     : createClient({
-      socket: { host: conn.host || '127.0.0.1', port: Number(conn.port) || 6379, tls: !!conn.ssl, rejectUnauthorized: conn.ssl ? !conn.sslInsecure : undefined, connectTimeout: 8000, reconnectStrategy: false },
+      socket: { ...socket, host: conn.host || '127.0.0.1', port: Number(conn.port) || 6379, tls: !!conn.ssl, rejectUnauthorized: conn.ssl ? !conn.sslInsecure : undefined },
       username: conn.user || undefined, password: conn.password || undefined, database: Number(conn.database) || 0
     });
   client.on('error', () => {});
@@ -29,18 +33,18 @@ export async function redis(conn) {
       const type = await cmd(['TYPE', k]);
       const ttl = Number(await cmd(['PTTL', k]));
       const n = Math.min(Number(b.limit) || PREVIEW, 10000);
-      let value, length;
+      let value, length, truncated;
       switch (type) {
-        case 'string': value = await cmd(['GET', k]); length = value?.length ?? 0; break;
-        case 'hash': { length = Number(await cmd(['HLEN', k])); const [, kv] = await cmd(['HSCAN', k, '0', 'COUNT', String(n)]); value = pairs(kv).map(([field, v]) => ({ field, value: v })); break; }
+        case 'string': length = Number(await cmd(['STRLEN', k])); truncated = length > MAX_STRING; value = truncated ? await cmd(['GETRANGE', k, '0', String(MAX_STRING - 1)]) : await cmd(['GET', k]); break;
+        case 'hash': { length = Number(await cmd(['HLEN', k])); const [, kv] = await cmd(['HSCAN', k, '0', 'COUNT', String(n)]); value = [...new Map(pairs(kv))].map(([field, v]) => ({ field, value: v })); break; }
         case 'list': length = Number(await cmd(['LLEN', k])); value = await cmd(['LRANGE', k, '0', String(n - 1)]); break;
-        case 'set': { length = Number(await cmd(['SCARD', k])); const [, m] = await cmd(['SSCAN', k, '0', 'COUNT', String(n)]); value = m; break; }
+        case 'set': { length = Number(await cmd(['SCARD', k])); const [, m] = await cmd(['SSCAN', k, '0', 'COUNT', String(n)]); value = [...new Set(m)]; break; }
         case 'zset': length = Number(await cmd(['ZCARD', k])); value = pairs(await cmd(['ZRANGE', k, '0', String(n - 1), 'WITHSCORES'])).map(([member, score]) => ({ member, score: Number(score) })); break;
         case 'stream': length = Number(await cmd(['XLEN', k])); value = (await cmd(['XREVRANGE', k, '+', '-', 'COUNT', String(n)])).map(([id, kv]) => ({ id, fields: Object.fromEntries(pairs(kv)) })); break;
         case 'none': throw Object.assign(new Error(`No such key: ${k}`), { status: 404 });
         default: value = null;
       }
-      return { key: k, type, ttl, length, value };
+      return { key: k, type, ttl, length, value, truncated };
     },
     async command(b) {
       if (!Array.isArray(b.args) || !b.args.length) throw Object.assign(new Error('An args array is required'), { status: 400 });
@@ -61,7 +65,13 @@ export async function redis(conn) {
       return { ...info, dbsize: Number(await cmd(['DBSIZE'])) };
     }
   };
-  return { dialect: 'redis', ops, close: () => client.quit().catch(() => client.disconnect()) };
+  return { dialect: 'redis', ops, alive: () => client.isReady, close: () => client.quit().catch(() => client.disconnect()) };
+}
+
+/** Select another database in a redis:// URL. */
+function withDatabase(uri, database) {
+  if (database === undefined || database === '') return uri;
+  try { const u = new URL(uri); u.pathname = `/${Number(database) || 0}`; return u.href; } catch { return uri; }
 }
 
 const pairs = (a) => { const out = []; for (let i = 0; i + 1 < (a?.length ?? 0); i += 2) out.push([a[i], a[i + 1]]); return out; };
