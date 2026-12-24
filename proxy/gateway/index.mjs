@@ -12,6 +12,7 @@
 import { timingSafeEqual } from 'node:crypto';
 import { readdirSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
+import { readBody } from '../body.mjs';
 import { mongodb } from './mongo.mjs';
 import { redis } from './redis.mjs';
 import { mssql, mysql, postgres, sqlite, sqliteRoot } from './sql.mjs';
@@ -26,40 +27,54 @@ const IDLE_MS = 10 * 60 * 1000;
 const pools = new Map();
 setInterval(() => {
   const now = Date.now();
-  for (const [k, p] of pools) if (now - p.used > IDLE_MS) { pools.delete(k); p.adapter.then((a) => a.close()).catch(() => {}); }
+  for (const [k, p] of pools) if (!p.active && now - p.used > IDLE_MS) discard(k);
 }, 60 * 1000).unref();
-
-async function adapterFor(conn) {
-  const f = FACTORIES[conn?.kind];
-  if (!f) throw Object.assign(new Error(`Unsupported kind: ${conn?.kind}`), { status: 400 });
-  checkHost(conn);
-  const key = keyOf(conn);
-  let p = pools.get(key);
-  if (!p) {
-    p = { adapter: f(conn), used: Date.now() };
-    pools.set(key, p);
-    p.adapter.catch(() => pools.delete(key));
-  }
-  p.used = Date.now();
-  return p.adapter;
-}
 
 const keyOf = (conn) => JSON.stringify([conn.kind, conn.uri, conn.host, conn.port, conn.user, conn.password, conn.database, conn.file, conn.ssl, conn.sslInsecure, conn.authSource]);
 
-/** Close and forget the adapter for these settings (after a connection error, or on request). */
-function drop(conn) {
-  const p = pools.get(keyOf(conn));
-  if (p) { pools.delete(keyOf(conn)); p.adapter.then((a) => a.close()).catch(() => {}); }
+/** Close and forget the adapter under this key (after a connection error, when idle, or on request). */
+function discard(key) {
+  const p = pools.get(key);
+  if (!p) return;
+  pools.delete(key);
+  return p.adapter.then((a) => a.close()).catch(() => {});
 }
 
-async function handle(op, body) {
+/** Close every database connection (on shutdown). */
+export const closeGateway = () => Promise.all([...pools.keys()].map(discard));
+
+/** Call `fn` with the open adapter for these settings. */
+async function withAdapter(conn, fn) {
+  const f = FACTORIES[conn.kind];
+  if (!f) throw Object.assign(new Error(`Unsupported kind: ${conn.kind}`), { status: 400 });
+  checkHost(conn);
+  const key = keyOf(conn);
+  const last = await pools.get(key)?.adapter.catch(() => null);
+  if (last?.alive && !last.alive()) discard(key); // e.g. the server was restarted
+  let p = pools.get(key);
+  if (!p) {
+    const opened = { adapter: f(conn), active: 0 };
+    p = opened;
+    pools.set(key, p);
+    p.adapter.catch(() => { if (pools.get(key) === opened) pools.delete(key); });
+  }
+  p.active++;
+  try { return await fn(await p.adapter); } catch (e) {
+    if (pools.get(key) === p && classify(e)[0] === 502) discard(key);
+    throw e;
+  } finally { p.active--; p.used = Date.now(); }
+}
+
+async function handle(op, body, signal) {
   const conn = { ...(body.conn ?? {}) };
   if (body.database !== undefined && body.database !== '') conn.database = body.database;
 
   if (op === 'sqlite/files') return sqliteFiles();
-  if (op === 'disconnect') { drop(conn); return { ok: true }; }
+  if (op === 'disconnect') { discard(keyOf(conn)); return { ok: true }; }
+  return withAdapter(conn, (a) => run(a, op, conn, body, signal));
+}
 
-  const a = await adapterFor(conn);
+async function run(a, op, conn, body, signal) {
   if (op.startsWith('mongo/') || op.startsWith('redis/')) {
     const fn = a.ops?.[op.split('/')[1]];
     if (!fn) throw Object.assign(new Error(`Unknown operation: ${op}`), { status: 404 });
@@ -82,7 +97,7 @@ async function handle(op, body) {
     case 'query': {
       if (!String(body.sql ?? '').trim()) throw Object.assign(new Error('"sql" is required'), { status: 400 });
       const start = performance.now();
-      const r = await a.query(body.sql, body.args, { mode: body.mode, limit: Math.min(Number(body.limit) || 1000, 100000) });
+      const r = await a.query(body.sql, body.args, { mode: body.mode, limit: Math.max(1, Math.min(Number(body.limit) || 1000, 100000)), signal });
       return { ...r, ms: Math.round((performance.now() - start) * 1000) / 1000 };
     }
     case 'batch': return { results: await a.batch(body.statements ?? []) };
@@ -110,13 +125,21 @@ function sqliteFiles() {
   return { root, files: out.slice(0, 500) };
 }
 
-/** HTTP status and code for a driver error. */
-function classify(e) {
+const CONSTRAINT = new Set([1062, 1451, 1452, 1216, 1217, 3819, 2627, 2601, 547]);
+const NO_CONNECTION = new Set(['ECONNREFUSED', 'ENOTFOUND', 'ETIMEDOUT', 'EHOSTUNREACH', 'ENETUNREACH', 'ECONNRESET', 'EPIPE', 'ESOCKET', 'ELOGIN', 'ENOTOPEN', 'ECONNCLOSED',
+  'PROTOCOL_CONNECTION_LOST', 'PROTOCOL_ENQUEUE_AFTER_FATAL_ERROR', '28P01', '28000', '3D000', '57P01', '57P02', '57P03']);
+
+/** HTTP status and code for a driver error; 502 means the connection itself failed. */
+export function classify(e) {
   if (e.status) return [e.status, e.code && typeof e.code === 'string' ? e.code : 'request'];
-  const code = String(e.code ?? '');
+  const code = String(e.code ?? ''), name = String(e.name ?? '');
   const n = Number(e.number ?? e.errno);
-  if (/^23/.test(code) || [1062, 1451, 1452, 1216, 1217, 3819, 2627, 2601, 547].includes(n) || /CONSTRAINT/i.test(code) || /constraint failed/i.test(e.message)) return [409, 'constraint'];
-  if (['ECONNREFUSED', 'ENOTFOUND', 'ETIMEDOUT', 'EHOSTUNREACH', 'ESOCKET', 'ETIMEOUT', 'ELOGIN'].includes(code) || code === '28P01' || code === '3D000' || n === 1045 || n === 18456 || /ECONNREFUSED|Server selection timed out|connect/i.test(e.name ?? '')) return [502, 'connection'];
+  if (code === 'ECANCEL' || code === '57014' || n === 1317) return [400, 'canceled'];
+  if (code === 'ETIMEOUT' && name === 'RequestError') return [504, 'timeout'];
+  if (/^23/.test(code) || CONSTRAINT.has(n) || /CONSTRAINT/i.test(code) || /constraint failed/i.test(e.message)) return [409, 'constraint'];
+  if (NO_CONNECTION.has(code) || code === 'ETIMEOUT' || /^08/.test(code) || n === 1045 || n === 18456
+    || /connect|ClientClosed|SocketClosed|^Mongo(Network|ServerSelection|Topology)/i.test(name)
+    || /^(Connection terminated|The client is closed|timeout exceeded when trying to connect)/i.test(e.message)) return [502, 'connection'];
   return [400, 'error'];
 }
 
@@ -174,17 +197,19 @@ export async function handleGateway(req, res, cors = {}) {
   if (req.method !== 'POST') { send(405, { error: 'POST only', code: 'method' }); return true; }
   const denied = gate(req);
   if (denied) { send(denied.status, { error: denied.error, code: denied.code }); return true; }
-  const chunks = [];
-  let size = 0;
-  for await (const c of req) { size += c.length; if (size > MAX_BODY) { send(413, { error: 'Request too large', code: 'too_large' }); return true; } chunks.push(c); }
+  const raw = await readBody(req, MAX_BODY);
+  if (raw === 'aborted') { res.destroy(); return true; }
+  if (raw === 'too_large') { send(413, { error: `Request larger than ${MAX_BODY} bytes (GATEWAY_MAX_BODY)`, code: 'too_large' }); return true; }
   let body;
-  try { body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'); } catch (e) { send(400, { error: `Invalid JSON: ${e.message}`, code: 'bad_request' }); return true; }
+  try { body = JSON.parse(raw.toString('utf8') || '{}'); } catch (e) { send(400, { error: `Invalid JSON: ${e.message}`, code: 'bad_request' }); return true; }
   const op = url.slice(4).split('?')[0];
+  // stop the query when nobody waits for its answer any more
+  const gone = new AbortController();
+  res.on('close', () => { if (!res.writableFinished) gone.abort(); });
   try {
-    send(200, await handle(op, body));
+    send(200, await handle(op, body ?? {}, gone.signal));
   } catch (e) {
     const [status, code] = classify(e);
-    if (status === 502) drop({ ...(body.conn ?? {}), ...(body.database ? { database: body.database } : {}) });
     send(status, { error: e.message || String(e), code, ...(e.statement !== undefined ? { statement: e.statement } : {}) });
   }
   return true;
