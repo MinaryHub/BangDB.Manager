@@ -145,6 +145,8 @@ node scripts/mock-bangdb.mjs          # 18080 포트에 모의 BangDB
 
 데스크톱 앱에는 프록시와 DB 게이트웨이가 내장되어 있습니다. BangDB 2.0 REST 서버는 "프록시 경유"(데스크톱에서 만든 REST 연결은 기본으로 켜짐)로, PostgreSQL·MySQL·SQL Server·SQLite·MongoDB·Redis 는 게이트웨이 주소를 비워 둔 채로 바로 연결됩니다. 게이트웨이 토큰은 앱이 실행마다 만들어 자기 창에 자동으로 넣습니다(`GATEWAY_TOKEN` 환경 변수로 고정 가능). SQLite 파일 폴더는 문서 폴더의 `BangDB Manager`(`SQLITE_ROOT` 로 변경).
 
+저장한 연결은 앱이 내부 서버에 쓰는 포트(처음 실행 때 47810 부터 빈 포트로 정하고 `port.json` 에 기록)에 묶여 있어 실행마다 같은 포트를 씁니다. 다른 프로그램이 그 포트를 쓰고 있으면 앱이 알려 주고 그동안만 다른 포트로 실행합니다. 연결은 지워지지 않으며, 그 프로그램을 닫고 앱을 다시 시작하면 보입니다.
+
 메뉴 **서버 → 휴대폰 접속 허용** 을 켜면 앱이 `http://<PC IP>:8080` 에서 같은 UI 를 제공하므로, 같은 Wi-Fi 의 휴대폰은 아무것도 설치하지 않고 브라우저로 접속해 "홈 화면에 추가"하면 됩니다(방화벽에서 8080 허용 필요, 포트는 `BANGDB_MANAGER_LAN_PORT`). 휴대폰에서 게이트웨이 DB 를 쓰려면 **서버 → 휴대폰 접속 주소·토큰 보기** 의 토큰을 연결 편집의 게이트웨이 토큰에 넣습니다.
 
 소스에서 만들려면: `npm run build && npm ci --omit=dev --prefix proxy && npm run desktop:linux` (또는 `desktop:win`, `desktop:mac`, 각 OS 에서 실행). 결과는 `release/` 에 생깁니다. 개발 중 실행은 `npm run build && npm run electron`.
@@ -166,6 +168,8 @@ docker run -p 8080:8080 -e GATEWAY_TOKEN=secret -e BANGDB_URL=http://192.168.0.1
 
 `dist/` 는 순수 정적 파일이므로 아무 정적 호스팅에 올려도 되지만, 그 경우 BangDB 서버가 CORS 헤더를 보내지 않으면 브라우저에서 직접 호출이 막힙니다. 이때는 프록시를 함께 쓰거나 네이티브 앱을 사용하세요.
 PWA 설치(홈 화면 추가)는 HTTPS 또는 localhost 에서만 가능합니다.
+
+`x-bangdb-target` 헤더로 프록시 대상을 고르는 기능(연결의 "프록시 경유")은 이 서버가 직접 서비스한 페이지의 요청만 받습니다. `ALLOW_TARGET_HEADER=0` 이면 완전히 끕니다.
 
 ## Android / iOS 네이티브 앱
 
@@ -198,7 +202,9 @@ bangdb -http 0.0.0.0:18081 -http-cors '*' -password s3cret app.db
 - 연결 추가 → 서버 종류에서 DB 를 고르고 호스트·포트·계정(또는 연결 문자열)을 입력합니다. 게이트웨이 주소를 비우면 이 앱을 띄운 서버를 씁니다. **휴대폰 앱(Capacitor)은 게이트웨이 주소를 꼭 입력**해야 합니다.
 - 모든 요청은 `POST /gw/<작업>` 에 `{ conn: {kind, host, port, user, password, database, …}, … }` 를 보내는 형태이고, 게이트웨이는 연결 설정별로 풀을 만들어 10분간 재사용합니다.
 - 관계형 DB 는 BangDB (Go) HTTP API 와 같은 응답 형태(`tables`, `query`, `batch`)로 바꿔 주므로 그리드·구조 편집·덤프 화면을 그대로 씁니다. 방언 차이(따옴표, 페이지, 자동 증가, ALTER, EXPLAIN, 유지 보수 명령, 리터럴)는 `src/api/dialect.ts` 에 있습니다.
-- 행 편집은 기본 키로 행을 찾습니다. 기본 키가 없으면 SQLite 는 `rowid`, PostgreSQL 은 `ctid` 를 쓰고, MySQL·SQL Server 는 읽기 전용이 됩니다.
+- 행 편집은 기본 키로 행을 찾습니다. 기본 키가 없으면 SQLite 는 `rowid`, PostgreSQL 은 `ctid` 를 쓰고, MySQL·SQL Server 는 읽기 전용이 됩니다. 저장하려는 행이 그사이 지워졌거나 키가 바뀌었으면 아무것도 저장하지 않고 오류로 알립니다.
+- 연결은 여러 화면이 함께 쓰므로 SQL 콘솔의 한 번 실행이 한 세션입니다. 끝났을 때 열려 있는 트랜잭션은 롤백하고(결과에 안내 표시), `SET`·`USE` 는 그 실행 안에서만 유효합니다. 실행 중인 조회는 **Cancel** 로 멈추며, PostgreSQL·MySQL·SQL Server 에서는 DB 쪽 실행도 취소합니다.
+- "Run SQL script" 는 `DELIMITER`(MySQL), `GO`(SQL Server), 트리거·프로시저 본문을 이해합니다. PostgreSQL 덤프는 `pg_dump --inserts` 로 만든 것만 실행할 수 있습니다(`COPY … FROM stdin` 은 psql 전용).
 
 | 환경 변수 | 뜻 |
 |---|---|
@@ -252,8 +258,15 @@ git push && git push origin v0.6.0
 ## 테스트
 
 ```bash
-npm test            # vitest: API·SQL 방언·키셋 페이지(SQLite)·변경 기록 파싱·피드백 URL·업데이트 비교·게이트웨이
+npm test            # vitest: 단위 테스트(API·SQL 방언·변경 기록 파싱·피드백 URL·업데이트 비교 등), 프록시 서버 HTTP 테스트, SQLite 왕복 테스트
 node e2e/smoke.mjs ./shots   # Playwright 스모크 (모의 서버 + 프록시 실행 후, 스마트폰 뷰포트)
+```
+
+`test/databases.test.ts` 는 앱의 SQL 클라이언트로 실제 DB 에 넣기·고치기·찾기·덤프·복원을 해 보고 값이 그대로인지 비교합니다. SQLite 는 항상, 나머지는 주소를 환경 변수로 줄 때만 실행됩니다(`npm install --prefix proxy` 필요). `bdbm_` 로 시작하는 객체를 만들고 지우므로 버려도 되는 서버를 쓰세요.
+
+```bash
+TEST_POSTGRES='{"host":"127.0.0.1","port":5432,"user":"postgres","password":"pw","database":"postgres"}' npm test
+# TEST_MYSQL, TEST_MSSQL, TEST_MONGODB, TEST_REDIS 도 같은 형식
 ```
 
 스토어용 스크린샷 다시 만들기는 [`screenshots/README.md`](./screenshots/README.md) 를 보세요.
@@ -268,9 +281,10 @@ src/pages/      서버 / DB / 테이블 / 테이블 상세 / SQL / REST 콘솔 /
 src/components/ 레이아웃(하단 탭·사이드바), 빠른 열기, 모달, 토스트, 데이터 그리드, 행 폼, 스키마 폼, 업데이트 바, 피드백
 src/update.ts   업데이트 (PWA 서비스 워커 / Android 릴리즈 확인 / 데스크톱 electron-updater 연결)
 src/feedback.ts GitHub 이슈 작성 URL · 진단 정보
-proxy/          정적 파일 + CORS 프록시 + DB 게이트웨이 (lib.mjs 는 데스크톱 앱과 공유)
+proxy/          정적 파일 + CORS 프록시 + DB 게이트웨이 (lib.mjs 는 데스크톱 앱과, gateway/lex.mjs 는 화면 코드와 공유)
 electron/       데스크톱 셸 (내장 프록시·게이트웨이, 휴대폰 접속 LAN 서버, updater.mjs, preload.cjs)
 scripts/        release · release-notes · bump-version · 모의 BangDB 서버 · 스토어 스크린샷 · 앱 아이콘(icon.mjs) · 기능 그래픽
+test/           서버 HTTP 테스트, 실제 DB 왕복 테스트
 branding/ assets/ 앱 아이콘 원본 SVG 변형 · Android 아이콘 생성용 PNG (npm run icons 로 다시 만듦)
 .github/        CI·릴리즈 워크플로, 이슈 양식(버그·기능·질문), FUNDING.yml(GitHub Sponsors)
 screenshots/    스토어·앱 소개용 이미지
