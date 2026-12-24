@@ -5,6 +5,7 @@
 // phones use the app without installing anything.
 import { app, BrowserWindow, Menu, dialog, ipcMain, shell, clipboard, session } from 'electron';
 import { randomBytes } from 'node:crypto';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import os from 'node:os';
@@ -18,6 +19,8 @@ const SPONSOR_URL = 'https://github.com/sponsors/knoxxr';
 const here = dirname(fileURLToPath(import.meta.url));
 const dist = join(here, '..', 'dist');
 const LAN_PORT = Number(process.env.BANGDB_MANAGER_LAN_PORT || 8080);
+/** First of the ports tried for this window's own server; see startLocal(). */
+const LOCAL_PORT = 47810;
 
 // The gateway reads GATEWAY_TOKEN when it loads: fix a token first so that
 // phones on the LAN can use it, and inject it into this window's own requests.
@@ -26,14 +29,16 @@ process.env.GATEWAY_TOKEN = TOKEN;
 if (!process.env.SQLITE_ROOT) process.env.SQLITE_ROOT = join(app.getPath('documents'), 'BangDB Manager');
 
 let gateway = null;   // handleGateway, when the drivers are bundled
+let closeGateway = async () => {};
 let gatewayError = '';
 let local = null;     // { server, port } bound to 127.0.0.1 for the window
 let lan = null;       // { server, port } bound to 0.0.0.0 for phones
 let win = null;
+let portTaken = 0;    // the usual port, when another program uses it
 
 async function loadGateway() {
   try {
-    ({ handleGateway: gateway } = await import('../proxy/gateway/index.mjs'));
+    ({ handleGateway: gateway, closeGateway } = await import('../proxy/gateway/index.mjs'));
   } catch (e) {
     gatewayError = e.message;
   }
@@ -47,9 +52,22 @@ function lanAddresses() {
   return out;
 }
 
+/**
+ * Start the window's server on the same port every time: the page's origin
+ * includes the port, and the saved connections (localStorage) belong to it.
+ */
 async function startLocal() {
   const server = createProxyServer({ dist, gateway });
-  const port = await listen(server, 0, '127.0.0.1');
+  const file = join(app.getPath('userData'), 'port.json');
+  let saved = 0;
+  try { saved = Number(JSON.parse(readFileSync(file, 'utf8')).port) || 0; } catch { /* first start */ }
+  let port = 0;
+  for (const p of [...(saved ? [saved] : []), ...Array.from({ length: 10 }, (_, i) => LOCAL_PORT + i), 0]) {
+    try { port = await listen(server, p, '127.0.0.1'); break; } catch (e) { if (p === 0) throw e; }
+  }
+  if (!saved) { try { writeFileSync(file, JSON.stringify({ port })); } catch { /* asked for again next time */ } }
+  // keep the saved port: the next start finds the connections again
+  else if (port !== saved) portTaken = saved;
   local = { server, port };
   // this window's pages get the gateway token automatically
   session.defaultSession.webRequest.onBeforeSendHeaders({ urls: [`http://127.0.0.1:${port}/gw/*`] }, (details, cb) => {
@@ -136,6 +154,11 @@ function openInApp(route) {
   win.show();
 }
 
+/** Open a link in the default browser; other schemes could start programs. */
+function openOutside(url) {
+  if (/^(https?|mailto):/i.test(url)) shell.openExternal(url);
+}
+
 function createWindow() {
   win = new BrowserWindow({
     width: 1120, height: 780, minWidth: 360, minHeight: 480,
@@ -144,9 +167,23 @@ function createWindow() {
     webPreferences: { contextIsolation: true, sandbox: true, nodeIntegration: false, preload: join(here, 'preload.cjs') }
   });
   win.loadURL(`http://127.0.0.1:${local.port}/`);
-  win.webContents.setWindowOpenHandler(({ url }) => { shell.openExternal(url); return { action: 'deny' }; });
+  win.webContents.setWindowOpenHandler(({ url }) => { openOutside(url); return { action: 'deny' }; });
+  // the window only ever shows this app: anything else opens in the browser
+  win.webContents.on('will-navigate', (e, url) => {
+    if (new URL(url).origin === `http://127.0.0.1:${local.port}`) return;
+    e.preventDefault();
+    openOutside(url);
+  });
   win.on('closed', () => { win = null; });
 }
+
+// a second instance could not use the same port, so it would show no connections: bring up the first one instead
+if (!app.requestSingleInstanceLock()) app.exit(0);
+app.on('second-instance', () => {
+  if (!win) { if (local) createWindow(); return; }
+  if (win.isMinimized()) win.restore();
+  win.focus();
+});
 
 app.whenReady().then(async () => {
   await loadGateway();
@@ -163,9 +200,16 @@ app.whenReady().then(async () => {
   onLanguage(() => buildMenu());
   buildMenu();
   createWindow();
+  if (portTaken) {
+    const os = app.getLocale().slice(0, 2); // the language chosen in the app is saved under the usual port too
+    dialog.showMessageBox(win, {
+      type: 'warning', message: tr('Your saved connections are not shown this time', {}, os),
+      detail: tr('Another program is using port {port}, which this app keeps its connections under. Nothing is lost: close that program and restart BangDB Manager to see them again.', { port: portTaken }, os)
+    });
+  }
   initUpdater({ getWindow: () => win, onState: () => buildMenu() });
   app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
 });
 
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
-app.on('before-quit', () => { local?.server.close(); lan?.server.close(); });
+app.on('before-quit', () => { local?.server.close(); lan?.server.close(); closeGateway().catch(() => {}); });

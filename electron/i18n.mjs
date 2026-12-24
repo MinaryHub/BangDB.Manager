@@ -12,8 +12,8 @@ export function setLanguage(l) {
 }
 export const onLanguage = (f) => listeners.add(f);
 
-export function tr(s, vars) {
-  const base = lang === 'ko' ? KO[s] ?? s : s;
+export function tr(s, vars, l = lang) {
+  const base = l === 'ko' ? KO[s] ?? s : s;
   return vars ? base.replace(/\{(\w+)\}/g, (m, k) => (k in vars ? String(vars[k]) : m)) : base;
 }
 
@@ -73,5 +73,7 @@ export const KO = {
   'New version {v} available': '새 버전 {v} 있음',
   'Up to date ({v})': '최신 버전 ({v})',
   'Update error: {error}': '업데이트 오류: {error}',
-  'Automatic updates off': '자동 업데이트 꺼짐'
+  'Automatic updates off': '자동 업데이트 꺼짐',
+  'Your saved connections are not shown this time': '저장한 연결이 이번 실행에서는 보이지 않습니다',
+  'Another program is using port {port}, which this app keeps its connections under. Nothing is lost: close that program and restart BangDB Manager to see them again.': '이 앱이 연결을 저장해 두는 {port} 포트를 다른 프로그램이 쓰고 있습니다. 지워진 것은 없습니다. 그 프로그램을 닫고 BangDB Manager 를 다시 시작하면 연결이 보입니다.'
 };
