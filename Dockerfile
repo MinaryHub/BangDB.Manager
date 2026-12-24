@@ -15,7 +15,7 @@ WORKDIR /app
 COPY proxy/package*.json ./proxy/
 RUN npm ci --omit=dev --prefix proxy
 COPY --from=build /app/dist ./dist
-COPY proxy/server.mjs ./proxy/
+COPY proxy/*.mjs ./proxy/
 COPY proxy/gateway ./proxy/gateway
 # SQLITE_ROOT: the only folder whose SQLite files the gateway opens
 ENV PORT=8080 BANGDB_URL=http://127.0.0.1:18080 SQLITE_ROOT=/data
