@@ -14,3 +14,35 @@ jobs:
       - run: npm run build
       - uses: actions/upload-artifact@v4
         with: { name: web-dist, path: dist }
+  databases:
+    # the app's SQL client against real servers (test/databases.test.ts)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env: { POSTGRES_PASSWORD: pw }
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U postgres" --health-interval 5s --health-retries 20
+      mysql:
+        image: mysql:8.4
+        env: { MYSQL_ROOT_PASSWORD: pw, MYSQL_DATABASE: app }
+        ports: ['3306:3306']
+        options: --health-cmd "mysqladmin ping -h 127.0.0.1 -ppw" --health-interval 5s --health-retries 30
+      mongodb:
+        image: mongo:7
+        ports: ['27017:27017']
+      redis:
+        image: redis:7-alpine
+        ports: ['6379:6379']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - run: npm ci
+      - run: npm ci --prefix proxy
+      - run: npx vitest run test
+        env:
+          TEST_POSTGRES: '{"host":"127.0.0.1","user":"postgres","password":"pw","database":"postgres"}'
+          TEST_MYSQL: '{"host":"127.0.0.1","user":"root","password":"pw","database":"app"}'
+          TEST_MONGODB: '{"host":"127.0.0.1"}'
+          TEST_REDIS: '{"host":"127.0.0.1"}'
