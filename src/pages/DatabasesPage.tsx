@@ -3,7 +3,7 @@ import { useNavigate, useParams } from 'react-router-dom';
 import { createDb, dropDb, extractTables, listTables, serverStats } from '../api/bangdb';
 import type { ApiResult } from '../api/types';
 import { TopBar } from '../components/Layout';
-import { Field, JsonOut, Modal, ResultBadge, describeResult, useConfirm, useToast } from '../components/ui';
+import { Field, JsonOut, Modal, ResultBadge, describeResult, press, useConfirm, useToast } from '../components/ui';
 import { store, useConnection } from '../store/store';
 import { t, tp } from '../i18n';
 
@@ -65,12 +65,12 @@ export default function DatabasesPage() {
       <div className="list">
         {conn.databases.map((db) => (
           <div key={db} className="item">
-            <div className="grow" style={{ cursor: 'pointer' }} onClick={() => nav(`/c/${conn.id}/db/${encodeURIComponent(db)}`)}>
+            <div className="grow" style={{ cursor: 'pointer' }} {...press(() => nav(`/c/${conn.id}/db/${encodeURIComponent(db)}`), 'link')}>
               <div className="title">{db}{db === conn.defaultDb && <span className="badge" style={{ marginLeft: 8 }}>{t('Default')}</span>}</div>
               <div className="sub">{counts[db] === undefined ? t('Table count: press Refresh') : counts[db] === 'err' ? <span className="danger">{t('Load failed')}</span> : tp(counts[db] as number, '{n} table', '{n} tables')}</div>
             </div>
             <button className="btn sm" onClick={() => nav(`/c/${conn.id}/db/${encodeURIComponent(db)}/query`)}>SQL</button>
-            {conn.kind === 'rest' && <button className="btn sm ghost" title={t('Remove from the list only')} onClick={() => store.removeDatabase(conn.id, db)}>{t('Hide')}</button>}
+            {conn.kind === 'rest' && <button className="btn sm ghost" title={conn.databases.length > 1 ? t('Remove from the list only') : t('The list needs at least one database')} disabled={conn.databases.length < 2} onClick={() => store.removeDatabase(conn.id, db)}>{t('Hide')}</button>}
             {conn.kind === 'rest' && <button className="btn sm danger" onClick={() => drop(db)}>DROP</button>}
           </div>
         ))}

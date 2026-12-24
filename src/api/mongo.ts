@@ -29,6 +29,7 @@ export function ejsonText(v: unknown): string {
   if (o.$date !== undefined) return typeof o.$date === 'string' ? o.$date : JSON.stringify(o.$date);
   if (o.$numberDecimal !== undefined) return String(o.$numberDecimal);
   if (o.$numberLong !== undefined) return String(o.$numberLong);
+  if (o.$numberDouble !== undefined) return String(o.$numberDouble);
   if (o.$binary !== undefined) return 'Binary';
   return JSON.stringify(v);
 }
@@ -44,6 +45,7 @@ export function ejsonType(v: unknown): string {
   if ('$date' in o) return 'date';
   if ('$numberDecimal' in o) return 'decimal';
   if ('$numberLong' in o) return 'long';
+  if ('$numberDouble' in o) return 'double';
   if ('$binary' in o) return 'binary';
   return 'object';
 }

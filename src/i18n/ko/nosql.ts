@@ -51,7 +51,6 @@ const ko: Record<string, string> = {
   'Expired keys': '만료된 키',
   'Expiry (TTL)': '만료 (TTL)',
   'Export': '내보내기',
-  'Failed from item {n}: {error}': '{n}번째 항목부터 실패했습니다: {error}',
   'Field': '필드',
   'Fields': '필드',
   'Fields {example}': '필드 {example}',
@@ -179,5 +178,15 @@ const ko: Record<string, string> = {
   '{n}h': '{n}시간',
   '↑↓ for history. Any Redis command is run as-is — be careful, this includes FLUSHDB and FLUSHALL.': '↑↓ 로 기록을 불러옵니다. 모든 Redis 명령이 그대로 실행됩니다 — FLUSHDB, FLUSHALL 도 포함되니 주의하세요.',
   'Deleted {n} documents': '문서 {n}개를 삭제했습니다',
+  'Include _id in the fields to edit a document': '문서를 편집하려면 필드에 _id 를 포함하세요',
+  'Include _id in the fields to delete documents': '문서를 삭제하려면 필드에 _id 를 포함하세요',
+  'This document no longer exists': '이 문서는 이미 없습니다',
+  'Not saved: this document no longer exists': '저장하지 않았습니다: 이 문서는 이미 없습니다',
+  'Failed in items {from}–{to} ({n} imported before): {error}': '{from}–{to}번째 항목에서 실패했습니다(그 전에 {n}개 가져옴): {error}',
+  'Some entries hold binary data, shown as � here. Do not edit those: saving would replace their bytes.': '바이너리 데이터가 든 항목은 � 로 표시됩니다. 저장하면 원래 바이트가 바뀌니 편집하지 마세요.',
+  'Values of type {type} cannot be shown here. Use the Command tab.': '{type} 타입의 값은 여기서 볼 수 없습니다. 명령 탭을 쓰세요.',
+  'This value holds binary data, so it is read-only here.': '바이너리 데이터라서 여기서는 읽기 전용입니다.',
+  'Only the first 1 MB is shown, so the value is read-only here.': '처음 1 MB 만 표시하므로 여기서는 읽기 전용입니다.',
+  'Remove {name}': '{name} 제거',
 };
 export default ko;

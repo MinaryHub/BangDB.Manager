@@ -11,18 +11,37 @@ export function onRequest(l: Listener): () => void {
 }
 
 let seq = 0;
+const LOG_BODY = 20000;
+const clip = (s: string) => (s.length > LOG_BODY ? `${s.slice(0, LOG_BODY)}\n… (${s.length.toLocaleString()} characters)` : s);
+
+/** Request body for the log: the connection's secrets never get there. */
+export function loggedBody(body: unknown): string | undefined {
+  if (body === undefined) return undefined;
+  if (typeof body === 'string') return clip(body);
+  const mask = (v: unknown) => (v ? '•••' : v);
+  let b = body;
+  if (b && typeof b === 'object' && !Array.isArray(b)) {
+    const o = b as Record<string, unknown>;
+    if (o.conn && typeof o.conn === 'object') {
+      const c = o.conn as Record<string, unknown>;
+      b = { ...o, conn: { ...c, ...('password' in c ? { password: mask(c.password) } : {}), ...('uri' in c ? { uri: mask(c.uri) } : {}) } };
+    } else if ('user' in o && 'pass' in o) b = { ...o, pass: mask(o.pass) };
+  }
+  return clip(JSON.stringify(b, null, 2));
+}
+
 function emit(conn: Connection, res: ApiResult, body?: unknown) {
-  const entry: RequestLogEntry = {
-    ...res,
-    id: `${Date.now()}-${seq++}`,
-    at: Date.now(),
-    connectionId: conn.id,
-    requestBody: body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body, null, 2)
-  };
+  const { data: _data, ...rest } = res;
+  const entry: RequestLogEntry = { ...rest, text: clip(res.text), id: `${Date.now()}-${seq++}`, at: Date.now(), connectionId: conn.id, requestBody: loggedBody(body) };
   listeners.forEach((l) => l(entry));
 }
 
-export interface CallOptions {
+export interface RequestOptions {
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+export interface CallOptions extends RequestOptions {
   params?: Record<string, string | number | undefined>;
   body?: unknown;
   query?: Record<string, string | number | boolean | undefined>;
@@ -49,14 +68,14 @@ export async function call<T = unknown>(conn: Connection, key: EndpointKey, opts
       .join('&');
     if (qs) path += (path.includes('?') ? '&' : '?') + qs;
   }
-  const res = (await rawRequest(conn, { method: ep.method, path, body: opts.body })) as ApiResult<T>;
+  const res = (await rawRequest(conn, { method: ep.method, path, body: opts.body, timeoutMs: opts.timeoutMs, signal: opts.signal })) as ApiResult<T>;
   emit(conn, res, opts.body);
   return res;
 }
 
 /** Free-form request used by the REST console. */
-export async function raw(conn: Connection, method: ApiResult['method'], path: string, body?: unknown): Promise<ApiResult> {
-  const res = await rawRequest(conn, { method, path, body });
+export async function raw(conn: Connection, method: ApiResult['method'], path: string, body?: unknown, opts: RequestOptions = {}): Promise<ApiResult> {
+  const res = await rawRequest(conn, { method, path, body, ...opts });
   emit(conn, res, body);
   return res;
 }
@@ -115,8 +134,8 @@ export const delDoc = (c: Connection, db: string, table: string, key: string, pk
   isGo(c) ? go.deleteByKey(c, table, pk, key) : call(c, 'delDoc', { params: { db, table, key } });
 export const scanDocs = (c: Connection, db: string, table: string, body: Record<string, unknown>) =>
   call(c, 'scanDocs', { params: { db, table }, body });
-export const sql = (c: Connection, db: string, statement: string) =>
-  isGo(c) ? go.goQuery(c, statement) : call(c, 'query', { params: { db }, body: { sql: statement } });
+export const sql = (c: Connection, db: string, statement: string, opts: RequestOptions = {}) =>
+  isGo(c) ? go.goQuery(c, statement, undefined, {}, opts) : call(c, 'query', { params: { db }, body: { sql: statement }, ...opts });
 export const serverStats = (c: Connection) => (isGo(c) ? go.goStats(c) : call(c, 'serverStats'));
 /** Connection test: Go health + tables, REST table list. */
 export const ping = (c: Connection, db: string) => (isGo(c) ? go.goTables(c) : listTables(c, db));

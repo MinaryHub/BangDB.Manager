@@ -92,7 +92,7 @@ export function DataGrid(p: GridProps) {
                 {c.pk && <span className="pk-ico" title={t('Primary key')}>🔑</span>}
                 {c.name}
                 {p.sort?.col === c.name && <span>{p.sort.desc ? ' ▼' : ' ▲'}</span>}
-                <span className="ctype">{[c.decl || c.type || 'ANY', c.notNull ? 'NOT NULL' : '', c.default ? `= ${c.default}` : ''].filter(Boolean).join(' · ')}</span>
+                <span className="ctype">{[c.decl || c.type || 'ANY', c.notNull ? 'NOT NULL' : '', c.default ? `= ${c.default}` : '', c.generated !== undefined ? t('generated') : ''].filter(Boolean).join(' · ')}</span>
               </th>
             ))}
           </tr>
@@ -110,7 +110,7 @@ export function DataGrid(p: GridProps) {
   );
 }
 
-const isEditable = (c: ColumnInfo, readOnly?: boolean) => !readOnly && affinity(c) !== 'BLOB';
+const isEditable = (c: ColumnInfo, readOnly?: boolean) => !readOnly && affinity(c) !== 'BLOB' && c.generated === undefined;
 const NO_EDITS: Record<string, unknown> = {};
 
 const Row = memo(function Row({ r, columns, readOnly, edits, del, sel, editingCol, h }: {
@@ -138,6 +138,7 @@ const Row = memo(function Row({ r, columns, readOnly, edits, del, sel, editingCo
                   if (!sameValue(val, r.values[c.name]) || has) h.edit(r.key, c.name, val);
                   if (next) h.move(r.key, c.name, next); else h.stopEdit();
                 }}
+                onLeave={(next) => { if (next) h.move(r.key, c.name, next); else h.stopEdit(); }}
                 onCancel={h.stopEdit}
                 onError={h.error} />
             </td>
@@ -160,16 +161,21 @@ const Row = memo(function Row({ r, columns, readOnly, edits, del, sel, editingCo
 const sameValue = (a: unknown, b: unknown) => a === b || (a !== null && b !== null && typeof a === 'object' && JSON.stringify(a) === JSON.stringify(b));
 
 /** Inline editor: Enter saves and moves down, Tab moves right, Esc cancels. */
-function CellEditor({ col, value, onCommit, onCancel, onError }: {
+function CellEditor({ col, value, onCommit, onLeave, onCancel, onError }: {
   col: ColumnInfo; value: unknown;
-  onCommit: (v: unknown, next?: Dir) => void; onCancel: () => void; onError: (m: string) => void;
+  onCommit: (v: unknown, next?: Dir) => void;
+  /** Leave the cell without having typed anything: its value stays exactly as it was read. */
+  onLeave: (next?: Dir) => void;
+  onCancel: () => void; onError: (m: string) => void;
 }) {
   const [text, setText] = useState(editText(value));
   const [isNull, setIsNull] = useState(value === null);
+  const touched = useRef(false);
   const ref = useRef<HTMLInputElement & HTMLSelectElement>(null);
   useEffect(() => { ref.current?.focus(); if (ref.current && 'select' in ref.current && ref.current.tagName === 'INPUT') ref.current.select(); }, []);
 
   function commit(next?: Dir) {
+    if (!touched.current) { onLeave(next); return; }
     if (isNull) { onCommit(null, next); return; }
     try { onCommit(parseInput(text, col), next); } catch (e) { onError((e as Error).message); }
   }
@@ -182,7 +188,7 @@ function CellEditor({ col, value, onCommit, onCancel, onError }: {
   if (isBoolColumn(col)) {
     return (
       <select ref={ref} value={value === null ? '' : String(Number(value) ? 1 : 0)} onKeyDown={onKey} onBlur={() => onCancel()}
-        onChange={(e) => onCommit(e.target.value === '' ? null : Number(e.target.value))}>
+        onChange={(e) => onCommit(e.target.value === '' ? null : typeof value === 'boolean' ? e.target.value === '1' : Number(e.target.value))}>
         <option value="">NULL</option><option value="1">{t('true (1)')}</option><option value="0">{t('false (0)')}</option>
       </select>
     );
@@ -192,7 +198,7 @@ function CellEditor({ col, value, onCommit, onCancel, onError }: {
     <div style={{ display: 'flex', alignItems: 'stretch' }}>
       <input ref={ref} value={isNull ? '' : text} placeholder={isNull ? 'NULL' : ''}
         inputMode={a === 'INTEGER' ? 'numeric' : a === 'REAL' ? 'decimal' : undefined}
-        onChange={(e) => { setIsNull(false); setText(e.target.value); }}
+        onChange={(e) => { touched.current = true; setIsNull(false); setText(e.target.value); }}
         onKeyDown={onKey} onBlur={() => commit()} />
       {!col.notNull && !col.pk && (
         <button type="button" className="btn sm ghost" style={{ minHeight: 0, borderRadius: 0, border: 0 }} title={t('Set to NULL')}

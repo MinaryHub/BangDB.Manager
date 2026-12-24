@@ -4,14 +4,15 @@ import { extractRows, sql } from '../api/bangdb';
 import { downloadText, toCsv } from '../api/data';
 import { dialectOf, isSqlKind, type Dialect } from '../api/dialect';
 import { cachedTables, errorText, goQuery, invalidateTables, statementAt } from '../api/goapi';
+import { LONG_TIMEOUT } from '../api/http';
 import type { ApiResult, Connection, GoQueryResponse, GoTableInfo } from '../api/types';
 import { MOD_KEY, TopBar } from '../components/Layout';
-import { DataTable, JsonOut, ResultBadge, describeResult } from '../components/ui';
+import { DataTable, JsonOut, ResultBadge, describeResult, press } from '../components/ui';
 import { useDbConnection } from '../store/store';
 import { t, tp, tx } from '../i18n';
 
 const HIST_KEY = 'bangdb-manager.sql-history';
-function loadHist(): string[] { try { return JSON.parse(localStorage.getItem(HIST_KEY) || '[]'); } catch { return []; } }
+function loadHist(): string[] { try { const h = JSON.parse(localStorage.getItem(HIST_KEY) || '[]'); return Array.isArray(h) ? h : []; } catch { return []; } }
 
 /** Templates for the statements knoxxr/bangdb supports. */
 const BANGDB_SNIPPETS: [string, string][] = [
@@ -102,6 +103,8 @@ export default function QueryPage() {
   const [argErr, setArgErr] = useState('');
   const [schemaVer, setSchemaVer] = useState(0);
   const ta = useRef<HTMLTextAreaElement>(null);
+  const running = useRef<AbortController | null>(null);
+  useEffect(() => () => running.current?.abort(), []);
   const rows = useMemo(() => (res?.ok ? extractRows(res.data) : []), [res]);
   if (!conn) return <div className="empty">{t('Connection not found.')}</div>;
 
@@ -116,27 +119,28 @@ export default function QueryPage() {
 
   /** Run the selection (or everything); `current` runs only the statement under the cursor. */
   async function run(prefix = '', current = false) {
-    if (!conn) return;
+    if (!conn || running.current) return;
     const el = ta.current;
     let sel = el && el.selectionEnd > el.selectionStart ? stmt.slice(el.selectionStart, el.selectionEnd) : stmt;
     if (current && el && el.selectionEnd === el.selectionStart) {
-      const at = statementAt(stmt, el.selectionStart);
+      const at = statementAt(stmt, el.selectionStart, d);
       sel = at.text;
       // show what runs: select it, as editors do
       if (at.text) el.setSelectionRange(at.start, at.end);
     }
     const s = sel.trim();
     if (!s) return;
-    setBusy(true); setArgErr('');
-    let r: ApiResult;
-    if (isGo) {
-      let a: unknown;
-      if (args.trim()) {
-        try { a = JSON.parse(args); } catch (e) { setArgErr(t('Parameter JSON error: {error}', { error: (e as Error).message })); setBusy(false); return; }
-      }
-      r = await goQuery(conn, prefix + s, a as unknown[] | undefined, { limit });
-    } else r = await sql(conn, db, s);
-    setRes(r); setBusy(false);
+    let a: unknown;
+    setArgErr('');
+    if (isGo && args.trim()) {
+      try { a = JSON.parse(args); } catch (e) { setArgErr(t('Parameter JSON error: {error}', { error: (e as Error).message })); return; }
+    }
+    const ctrl = new AbortController();
+    const opts = { timeoutMs: LONG_TIMEOUT, signal: ctrl.signal };
+    running.current = ctrl;
+    setBusy(true);
+    const r: ApiResult = isGo ? await goQuery(conn, prefix + s, a as unknown[] | undefined, { limit }, opts) : await sql(conn, db, s, opts);
+    if (running.current === ctrl) { running.current = null; setRes(r); setBusy(false); }
     if (r.ok && /\b(CREATE|DROP|ALTER|RENAME)\b/i.test(s)) setSchemaVer((v) => v + 1);
     const h = [s, ...hist.filter((x) => x !== s)].slice(0, 50);
     setHist(h); try { localStorage.setItem(HIST_KEY, JSON.stringify(h)); } catch { /* ignore */ }
@@ -172,6 +176,7 @@ export default function QueryPage() {
       </div>
       <div className="toolbar">
         <button className="btn primary" onClick={() => run()} disabled={busy} title={t('Runs the selection, or the whole editor')}>{busy ? t('Running…') : t('Run ({key}+Enter)', { key: MOD_KEY })}</button>
+        {busy && <button className="btn sm" onClick={() => running.current?.abort()} title={t('Stop waiting; the gateway also cancels the statement in PostgreSQL, MySQL and SQL Server')}>{t('Cancel')}</button>}
         <button className="btn sm" onClick={() => run('', true)} disabled={busy} title={t('Runs only the statement the cursor is in ({key}+Shift+Enter)', { key: MOD_KEY })}>{t('Run statement')}</button>
         {isGo && d.explain && <button className="btn sm" onClick={() => run(d.explain!.plan)} disabled={busy} title={t('Execution plan')}>{d.explain.plan.trim()}</button>}
         {isGo && d.explain?.analyze && <button className="btn sm" onClick={() => run(d.explain!.analyze!)} disabled={busy} title={t('Actually run and show rows and time per step')}>{d.explain.analyze.trim()}</button>}
@@ -211,6 +216,7 @@ export default function QueryPage() {
           {rows.length > 0 && <button className="btn sm ghost" onClick={() => downloadText(`query-${stamp()}.json`, JSON.stringify(rows, null, 2))}>JSON</button>}
         </div>
       )}
+      {g?.notice && <p className="warn small">{g.notice.split('\n').map((x) => t(x)).join(' ')}</p>}
       {res?.ok && (raw ? <JsonOut value={res.data} /> : g && !g.columns.length ? null : <DataTable rows={rows} />)}
       {g?.truncated && <p className="warn small">{t('Results were truncated by the row limit ({limit}). Use LIMIT or raise Max rows (server cap: MaxRows).', { limit })}</p>}
     </div>
@@ -251,7 +257,7 @@ function SchemaPanel({ conn, d, version, onInsert, onSelect }: { conn: Connectio
             <a href="#" className="small" style={{ float: 'right' }} onClick={(e) => { e.preventDefault(); onSelect(tb.name); }} title={t('Build SELECT statement')}>▶</a>
           </summary>
           {(tb.columns ?? []).map((c) => (
-            <div key={c.name} className="colname" onClick={() => onInsert(d.q(c.name))}><span>{c.pk ? '🔑 ' : ''}{c.name}</span><span>{c.decl || c.type}</span></div>
+            <div key={c.name} className="colname" {...press(() => onInsert(d.q(c.name)))}><span>{c.pk ? '🔑 ' : ''}{c.name}</span><span>{c.decl || c.type}</span></div>
           ))}
         </details>
       ))}

@@ -5,10 +5,15 @@
  * Dialect and default to BangDB's.
  */
 import type { ApiResult, ColumnInfo, Connection, CreateTableSpec, GoQueryResponse, GoTableInfo, IndexSpec, StorageSpec } from './types';
-import { call } from './bangdb';
-import { BANGDB, dialectOf, identityOf, type Dialect, type Identity } from './dialect';
-import { gw } from './gateway';
+import { commentEnd, quotedEnd, splitScript, splitStatements } from '../../proxy/gateway/lex.mjs';
 import { t, tp } from '../i18n';
+import { call, type RequestOptions } from './bangdb';
+import { minifyJson, uniqueNames } from './data';
+import { BANGDB, defaultSql, dialectOf, identityOf, type Dialect, type Identity } from './dialect';
+import { gw } from './gateway';
+import { LONG_TIMEOUT } from './http';
+
+export { defaultSql };
 
 /** Quote an identifier for BangDB SQL. */
 export const qi = (name: string) => `"${String(name).replace(/"/g, '""')}"`;
@@ -24,8 +29,8 @@ export function literal(v: unknown): string {
 
 // ---------- transport ----------
 
-export async function goQuery(c: Connection, sql: string, args?: unknown[] | Record<string, unknown>, extra: Record<string, unknown> = {}) {
-  const r = await (c.db ? gw<GoQueryResponse>(c, 'query', { sql, args, ...extra }) : call<GoQueryResponse>(c, 'goQuery', { body: { sql, args, ...extra } }));
+export async function goQuery(c: Connection, sql: string, args?: unknown[] | Record<string, unknown>, extra: Record<string, unknown> = {}, opts: RequestOptions = {}) {
+  const r = await (c.db ? gw<GoQueryResponse>(c, 'query', { sql, args, ...extra }, opts) : call<GoQueryResponse>(c, 'goQuery', { body: { sql, args, ...extra }, ...opts }));
   if (DDL.test(sql)) invalidateTables(c);
   return r;
 }
@@ -65,7 +70,8 @@ export const goTable = (c: Connection, table: string) => (c.db ? gw<GoTableInfo>
 export const goStats = (c: Connection) => (c.db ? gw(c, 'stats') : call(c, 'goStats'));
 export const goHealth = (c: Connection) => (c.db ? gw<{ ok: boolean; version: string }>(c, 'health') : call<{ ok: boolean; version: string }>(c, 'goHealth'));
 
-export interface Stmt { sql: string; args?: unknown[] }
+/** `mustAffect`: matching no row is an error that undoes the whole batch (gateway only). */
+export interface Stmt { sql: string; args?: unknown[]; mustAffect?: boolean }
 const EMPTY: GoQueryResponse = { columns: [], types: [], rows: [], rows_affected: 0, last_insert_id: 0, truncated: false, ms: 0 };
 
 /**
@@ -74,16 +80,16 @@ const EMPTY: GoQueryResponse = { columns: [], types: [], rows: [], rows_affected
  * last statement's result.
  */
 export async function execStatements(c: Connection, stmts: (string | Stmt)[]): Promise<ApiResult<GoQueryResponse>> {
-  const list = stmts.map((s) => (typeof s === 'string' ? { sql: s, args: [] } : { sql: s.sql, args: s.args ?? [] }));
+  const list = stmts.map((s) => (typeof s === 'string' ? { sql: s, args: [] } : { ...s, args: s.args ?? [] }));
   if (c.db) {
     const r = await gw<{ results: GoQueryResponse[] }>(c, 'batch', { statements: list });
     if (list.some((x) => DDL.test(x.sql))) invalidateTables(c);
     const results = r.ok ? r.data.results : [];
     return { ...r, data: (r.ok ? { ...(results[results.length - 1] ?? EMPTY), rows_affected: results.reduce((n, x) => n + (x.rows_affected ?? 0), 0) } : r.data) as GoQueryResponse };
   }
-  if (list.length === 1) return goQuery(c, list[0].sql, list[0].args.length ? list[0].args : undefined, { mode: 'exec' });
+  if (list.length === 1) return goQuery(c, list[0].sql, list[0].args.length ? list[0].args : undefined, { mode: 'exec' }, { timeoutMs: LONG_TIMEOUT });
   const { sql, args } = toScript(list);
-  return goQuery(c, sql, args.length ? args : undefined, { mode: 'exec' });
+  return goQuery(c, sql, args.length ? args : undefined, { mode: 'exec' }, { timeoutMs: LONG_TIMEOUT });
 }
 
 /** Statements with `?` → one BEGIN … COMMIT script with ?N parameters (BangDB). */
@@ -96,29 +102,24 @@ export function toScript(stmts: Stmt[]): { sql: string; args: unknown[] } {
   return { sql: `BEGIN;\n${body.join(';\n')};\nCOMMIT;`, args };
 }
 
-/** Replace bare `?` outside quotes. */
+/** Replace bare `?` outside quotes and comments. */
 function renumber(sql: string, next: () => string): string {
   let out = '';
-  for (let i = 0; i < sql.length; i++) {
-    const ch = sql[i];
-    if (ch === "'" || ch === '"' || ch === '`' || ch === '[') {
-      const close = ch === '[' ? ']' : ch;
-      let j = i + 1;
-      while (j < sql.length && sql[j] !== close) j++;
-      out += sql.slice(i, j + 1);
-      i = j;
-    } else if (ch === '?' && !/\d/.test(sql[i + 1] ?? '')) out += next();
-    else out += ch;
+  for (let i = 0; i < sql.length;) {
+    const e = Math.max(quotedEnd(sql, i, 'bangdb'), commentEnd(sql, i, 'bangdb'));
+    if (e > i) { out += sql.slice(i, e); i = e; continue; }
+    out += sql[i] === '?' && !/\d/.test(sql[i + 1] ?? '') ? next() : sql[i];
+    i++;
   }
   return out;
 }
 
-/** Rows of a /v1/query answer as objects keyed by column name. */
+/** Rows of a /v1/query answer as objects keyed by column name (a repeated name gets a number). */
 export function goRows(data: unknown): Record<string, unknown>[] {
   if (!data || typeof data !== 'object') return [];
   const d = data as Partial<GoQueryResponse>;
   if (!Array.isArray(d.columns) || !Array.isArray(d.rows)) return [];
-  const cols = d.columns;
+  const cols = uniqueNames(d.columns);
   return d.rows.map((r) => {
     const o: Record<string, unknown> = {};
     cols.forEach((c, i) => { o[c] = r[i]; });
@@ -157,18 +158,6 @@ export function columnDefSql(c: ColumnInfo, opts: { inTable?: boolean; pkInline?
     if (c.onDelete) s += ` ON DELETE ${c.onDelete}`;
   }
   return s;
-}
-
-/**
- * DEFAULT value as typed by the user: numbers, quoted strings, NULL, keywords
- * like CURRENT_TIMESTAMP, function calls and parenthesized expressions pass
- * through; bare words become string literals.
- */
-export function defaultSql(v: string): string {
-  if (/^[-+]?\d+(\.\d+)?([eE][-+]?\d+)?$/.test(v)) return v;
-  if (/^N?'.*'$/s.test(v) || /^\(.*\)$/s.test(v) || /^\w+\(.*\)$/s.test(v)) return v;
-  if (/^(NULL|TRUE|FALSE|CURRENT_TIMESTAMP|CURRENT_DATE|CURRENT_TIME)$/i.test(v)) return v.toUpperCase();
-  return `'${v.replace(/'/g, "''")}'`;
 }
 
 export function storageSql(s: StorageSpec | undefined): string {
@@ -211,7 +200,7 @@ export function createTableSql(spec: CreateTableSpec & CreateTableOptions, d: Di
   return `CREATE TABLE ${ine}${d.qt(spec.table_name.trim())} (\n  ${defs.join(',\n  ')}\n)${d.storage ? storageSql(spec.storage) : ''}`;
 }
 
-const execSql = (c: Connection, sql: string, args?: unknown[]) => goQuery(c, sql, args, { mode: 'exec' });
+const execSql = (c: Connection, sql: string, args?: unknown[]) => goQuery(c, sql, args, { mode: 'exec' }, { timeoutMs: LONG_TIMEOUT });
 
 export const createTable = (c: Connection, spec: CreateTableSpec & CreateTableOptions) => execSql(c, createTableSql(spec, dialectOf(c)));
 export const dropTable = (c: Connection, table: string) => execSql(c, `DROP TABLE ${dialectOf(c).qt(table)}`);
@@ -325,15 +314,33 @@ export function identityOrder(ident: Identity, d: Dialect): string {
   return ident.columns.map(d.q).join(', ');
 }
 
-/** One page of a table; `ident` true means BangDB's rowid, false a view. */
-export function pageSql(table: string, p: PageSpec, ident: Identity | boolean = true, d: Dialect = BANGDB): string {
+/** Columns whose values are written: not the ones the database computes. */
+export const writableColumns = (cols: ColumnInfo[] | undefined) => (cols ?? []).filter((c) => c.generated === undefined);
+/** Names of the writable columns when a table also has generated ones; undefined: all of them. */
+export function copyColumns(info: GoTableInfo): string[] | undefined {
+  const w = writableColumns(info.columns);
+  return w.length && w.length < (info.columns?.length ?? 0) ? w.map((c) => c.name) : undefined;
+}
+
+/** `*`, or a column list when the dialect needs an expression to read some column exactly. */
+function selectList(table: string, cols: ColumnInfo[], d: Dialect): string {
+  if (!d.exact || !cols.some((c) => d.exact!(c, ''))) return '*';
+  const T = d.qt(table);
+  return cols.map((c) => { const e = d.exact!(c, `${T}.${d.q(c.name)}`); return e ? `${e} AS ${d.q(c.name)}` : `${T}.${d.q(c.name)}`; }).join(', ');
+}
+
+/** One page of a table; `ident` true means BangDB's rowid, false a view. `cols` are the table's columns, where known. */
+export function pageSql(table: string, p: PageSpec, ident: Identity | boolean = true, d: Dialect = BANGDB, cols: ColumnInfo[] = []): string {
   const id: Identity = ident === true ? { kind: 'rowid', expr: 'rowid' } : ident === false ? null : ident;
-  const sel = id?.kind === 'rowid' ? `${id.expr} AS ${d.q(ROWID)}, *` : id?.kind === 'ctid' ? `ctid::text AS ${d.q(ROWID)}, *` : '*';
+  const list = selectList(table, cols, d);
+  const sel = id?.kind === 'rowid' ? `${id.expr} AS ${d.q(ROWID)}, *` : id?.kind === 'ctid' ? `ctid::text AS ${d.q(ROWID)}, *` : list;
+  // a converted column must be sorted by its value, not by the text selected under the same name
+  const order1 = (c: string) => (list === '*' ? d.q(c) : `${d.qt(table)}.${d.q(c)}`);
   let s = `SELECT ${sel} FROM ${d.qt(table)}`;
   if (p.where?.trim()) s += ` WHERE ${p.where.trim()}`;
-  let order = '';
-  if (p.orderBy) order = `${p.orderBy === ROWID ? identityOrder(id, d) || d.q(p.orderBy) : d.q(p.orderBy)}${p.desc ? ' DESC' : ''}`;
-  else order = identityOrder(id, d);
+  const byId = id?.kind === 'pk' ? id.columns.map(order1).join(', ') : identityOrder(id, d);
+  let order = byId;
+  if (p.orderBy) order = `${p.orderBy === ROWID ? byId || d.q(p.orderBy) : order1(p.orderBy)}${p.desc ? ' DESC' : ''}`;
   return d.page(s, order, Math.max(1, Math.floor(p.limit)), Math.max(0, Math.floor(p.offset)));
 }
 
@@ -421,7 +428,8 @@ export function changeScript(table: string, changes: RowChange[]): { sql: string
 }
 
 export function applyChanges(c: Connection, table: string, changes: RowChange[], ident?: Identity) {
-  return execStatements(c, changeStatements(table, changes, dialectOf(c), ident ?? { kind: 'rowid', expr: 'rowid' }));
+  const stmts = changeStatements(table, changes, dialectOf(c), ident ?? { kind: 'rowid', expr: 'rowid' });
+  return execStatements(c, stmts.map((s) => (/^(UPDATE|DELETE)\b/.test(s.sql) ? { ...s, mustAffect: true } : s)));
 }
 
 // ---------- typed values ----------
@@ -456,18 +464,25 @@ export function parseInput(text: string, col: ColumnInfo | undefined): unknown {
   }
   if (a === 'REAL') {
     if (!v) return null;
+    if (/^([-+]?infinity|nan)$/i.test(v)) return v;
     const n = Number(v);
     if (!Number.isFinite(n)) throw new Error(t('{name}: not a number', { name: col?.name ?? t('value') }));
-    return n;
+    // more digits than a JS number holds: leave the conversion to the database
+    return digits(v) > 15 ? v : n;
   }
-  if (a === 'ANY' && /^[-+]?\d+(\.\d+)?$/.test(v)) return Number(v);
+  // no declared type: only what is written like a number is one (not 007)
+  if (a === 'ANY' && /^-?(0|[1-9]\d*)(\.\d+)?$/.test(v) && digits(v) <= 15) return Number(v);
   return text;
 }
+
+/** Significant digits of a number as written. */
+const digits = (t: string) => t.replace(/e.*$/i, '').replace(/\D/g, '').replace(/^0+/, '').length;
 
 /** Value → text for an editor input. */
 export function editText(v: unknown): string {
   if (v === null || v === undefined) return '';
   if (isBlob(v)) return v.blob;
+  if (typeof v === 'boolean') return v ? '1' : '0'; // what the boolean editors use
   if (typeof v === 'object') return JSON.stringify(v);
   return String(v);
 }
@@ -499,18 +514,69 @@ export function orderByDependencies(tables: GoTableInfo[]): GoTableInfo[] {
   return out;
 }
 
+/** Views ordered so that a view comes after the views it selects from. */
+export function orderViews(views: GoTableInfo[]): GoTableInfo[] {
+  const out: GoTableInfo[] = [];
+  const seen = new Set<string>();
+  const visit = (v: GoTableInfo) => {
+    if (seen.has(v.name)) return;
+    seen.add(v.name);
+    const sql = v.sql ?? '';
+    for (const o of views) {
+      const base = o.name.slice(o.name.indexOf('.') + 1).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      if (o !== v && new RegExp(`(^|[^\\p{L}\\p{N}_])${base}($|[^\\p{L}\\p{N}_])`, 'iu').test(sql)) visit(o);
+    }
+    out.push(v);
+  };
+  views.forEach(visit);
+  return out;
+}
+
+/**
+ * ORDER BY that keeps LIMIT / OFFSET pages from overlapping: the row id, the
+ * primary key, or else every column that can be sorted.
+ */
+export function stableOrder(info: GoTableInfo, d: Dialect): string {
+  if (info.kind === 'view') return '';
+  if (d.id === 'bangdb' || info.rowid === 'rowid') return 'rowid';
+  const pk = primaryKeyColumns(info);
+  if (pk.length) return pk.map(d.q).join(', ');
+  if (info.rowid) return info.rowid;
+  return (info.columns ?? []).filter((c) => affinity(c) !== 'BLOB' && !/json|xml|text|\(max\)|geo|variant/i.test(c.decl ?? '')).map((c) => d.q(c.name)).join(', ');
+}
+
 export interface ReadOptions {
   onPage?: (rowsSoFar: number) => void;
   pageSize?: number;
   where?: string;
-  /** How rows are identified (identityOf): rowid / primary key pages by key instead of OFFSET. */
-  ident?: Identity;
+  signal?: AbortSignal;
 }
 
+/**
+ * Whether `key > literal` agrees with ORDER BY key, so that paging by key
+ * neither skips nor repeats rows. Not so for floats (the text is not the
+ * stored value), MySQL ENUM (sorted by position, compared as text) and SQL
+ * Server varchar (sorted by the column's rules, compared by Unicode's), among
+ * others; so only types known to work are listed.
+ */
+function keyComparable(c: ColumnInfo | undefined, d: Dialect): boolean {
+  if (d.id === 'sqlite' || d.id === 'bangdb') return true; // values carry their own type
+  const decl = c?.decl ?? '';
+  if (d.id === 'mssql' && /^(char|varchar|text)/i.test(decl)) return false;
+  if (d.id === 'postgres' && /^numeric/i.test(decl)) return true;
+  return /^((tiny|small|medium|big)?int|integer|boolean|(small|big)?serial|bit$|n?(var)?char|character|text|uuid|uniqueidentifier|date|time|smalldatetime)/i.test(decl);
+}
+
+/** Key values that survive the trip through JSON and a SQL literal exactly. */
+const keyExact = (v: unknown, d: Dialect) => (typeof v === 'number' ? Number.isSafeInteger(v)
+  : typeof v === 'boolean' || (typeof v === 'string' && !((d.id === 'sqlite' || d.id === 'bangdb') && /^-?\d{16,}$/.test(v)))); // there, an integer too big for JSON
+
 /** Key columns for keyset paging: what to ORDER BY, and where each key is in the answer. */
-export function keysetOf(ident: Identity | undefined, d: Dialect): { select: string; exprs: string[]; names: string[]; hidden?: string } | null {
+export function keysetOf(ident: Identity | undefined, d: Dialect, columns: ColumnInfo[] = []): { select: string; exprs: string[]; names: string[]; hidden?: string } | null {
   if (ident?.kind === 'rowid') return { select: `${ident.expr} AS ${d.q(ROWID)}, *`, exprs: [ident.expr], names: [ROWID], hidden: ROWID };
-  if (ident?.kind === 'pk' && ident.columns.length) return { select: '*', exprs: ident.columns.map(d.q), names: ident.columns };
+  if (ident?.kind === 'pk' && ident.columns.length && ident.columns.every((k) => keyComparable(columns.find((c) => c.name === k), d))) {
+    return { select: '*', exprs: ident.columns.map(d.q), names: ident.columns };
+  }
   return null;
 }
 
@@ -520,24 +586,31 @@ export function keysetOf(ident: Identity | undefined, d: Dialect): { select: str
  */
 export function afterKeySql(exprs: string[], last: unknown[], d: Dialect): string {
   const terms = exprs.map((e, i) => [...exprs.slice(0, i).map((p, j) => `${p} = ${d.literal(last[j])}`), `${e} > ${d.literal(last[i])}`].join(' AND '));
-  return terms.length === 1 ? terms[0] : terms.map((t) => `(${t})`).join(' OR ');
+  return terms.length === 1 ? terms[0] : terms.map((x) => `(${x})`).join(' OR ');
 }
 
 /**
- * Read a whole table page by page (servers cap one answer).
+ * Read a whole table page by page (servers cap one answer); `only` names the
+ * columns to read.
  *
  * With a rowid or primary key each page starts after the previous page's
  * last key (WHERE key > …), so every page costs the same; OFFSET paging,
  * used otherwise, re-reads all earlier rows for each page and slows down
  * quadratically on big tables. Falls back to OFFSET (continuing where it
- * was) when the database rejects the key query or a key is NULL / binary.
+ * was) when the database rejects the key query or a key cannot be compared
+ * reliably.
  */
-export async function readAll(c: Connection, table: string, o: ReadOptions = {}): Promise<{ columns: string[]; rows: unknown[][] }> {
+export async function readAll(c: Connection, info: GoTableInfo, { onPage, pageSize = 500, where, signal }: ReadOptions = {}, only?: string[]): Promise<{ columns: string[]; rows: unknown[][] }> {
   const d = dialectOf(c);
-  const pageSize = o.pageSize ?? 500;
-  const ks = keysetOf(o.ident, d);
-  const userWhere = o.where?.trim() ? `(${o.where.trim()})` : '';
-  const order = ks ? ks.exprs.join(', ') : o.ident ? identityOrder(o.ident, d) : d.id === 'bangdb' ? 'rowid' : '';
+  const cols = (info.columns ?? []).filter((x) => !only || only.includes(x.name));
+  const exact = selectList(info.name, cols, d);
+  const T = d.qt(info.name);
+  const list = exact === '*' && only ? only.map(d.q).join(', ') : exact;
+  // a converted column is sorted and compared by its value, not by the text selected under the same name
+  const ref = (x: string) => (exact === '*' ? x : `${T}.${x}`);
+  const order = stableOrder(info, d).split(', ').filter(Boolean).map(ref).join(', ');
+  const ks = info.kind === 'view' ? null : keysetOf(identityOf(d, info), d, info.columns);
+  const userWhere = where?.trim() ? `(${where.trim()}\n)` : '';
   let columns: string[] = [];
   const rows: unknown[][] = [];
   let keyset = !!ks;
@@ -545,15 +618,15 @@ export async function readAll(c: Connection, table: string, o: ReadOptions = {})
   for (;;) {
     let sql: string;
     if (keyset && ks) {
-      const conds = [userWhere, last ? `(${afterKeySql(ks.exprs, last, d)})` : ''].filter(Boolean);
-      sql = d.page(`SELECT ${ks.select} FROM ${d.qt(table)}${conds.length ? ` WHERE ${conds.join(' AND ')}` : ''}`, order, pageSize, 0);
+      const conds = [userWhere, last ? `(${afterKeySql(ks.exprs.map(ref), last, d)})` : ''].filter(Boolean);
+      sql = d.page(`SELECT ${ks.hidden ? `${ks.exprs[0]} AS ${d.q(ks.hidden)}, ` : ''}${list} FROM ${T}${conds.length ? ` WHERE ${conds.join(' AND ')}` : ''}`, ks.exprs.map(ref).join(', '), pageSize, 0);
     } else {
-      sql = d.page(`SELECT * FROM ${d.qt(table)}${userWhere ? ` WHERE ${userWhere}` : ''}`, order, pageSize, rows.length);
+      sql = d.page(`SELECT ${list} FROM ${T}${userWhere ? ` WHERE ${userWhere}` : ''}`, order, pageSize, rows.length);
     }
-    const r = await goQuery(c, sql, undefined, { limit: pageSize });
+    const r = await goQuery(c, sql, undefined, { limit: pageSize }, { timeoutMs: LONG_TIMEOUT, signal });
     if (!r.ok) {
-      if (keyset && !last) { keyset = false; continue; }
-      throw new Error(`${table}: ${errorText(r)}`);
+      if (keyset && !last && !signal?.aborted) { keyset = false; continue; }
+      throw new Error(`${info.name}: ${errorText(r)}`);
     }
     let cols = r.data.columns;
     let page = r.data.rows;
@@ -562,8 +635,7 @@ export async function readAll(c: Connection, table: string, o: ReadOptions = {})
       const tail = page[page.length - 1];
       if (tail) {
         last = at.map((i) => (i < 0 ? null : tail[i]));
-        // a key that cannot be compared reliably: carry on by OFFSET
-        if (at.some((i) => i < 0) || last.some((v) => v === null || v === undefined || typeof v === 'object')) keyset = false;
+        if (!last.every((v) => keyExact(v, d))) keyset = false; // carry on by OFFSET
       }
       if (ks.hidden) {
         const h = cols.indexOf(ks.hidden);
@@ -571,11 +643,21 @@ export async function readAll(c: Connection, table: string, o: ReadOptions = {})
       }
     }
     columns = cols;
-    rows.push(...page);
-    o.onPage?.(rows.length);
+    for (const row of page) rows.push(row);
+    onPage?.(rows.length);
     if (r.data.rows.length < pageSize) break;
   }
   return { columns, rows };
+}
+
+/** Rows as objects for a JSON export: JSON columns become nested values unless that would change their numbers. */
+export function exportDocs(columns: string[], rows: unknown[][], info: GoTableInfo): Record<string, unknown>[] {
+  const json = columns.map((n) => isJsonColumn(info.columns?.find((c) => c.name === n)));
+  const nest = (v: unknown) => {
+    if (typeof v !== 'string' || !/^\s*[[{]/.test(v)) return v;
+    try { const o = JSON.parse(v); return JSON.stringify(o) === minifyJson(v) ? o : v; } catch { return v; }
+  };
+  return rows.map((r) => Object.fromEntries(columns.map((c, i) => [c, json[i] ? nest(r[i]) : r[i]])));
 }
 
 /** SQL script with the schema and data of every table (or `only`), then the views. */
@@ -586,10 +668,12 @@ export async function dumpSql(c: Connection, onProgress?: (msg: string) => void,
   const all = r.data.tables.filter((tb) => !only || only.includes(tb.name));
   const tables = orderByDependencies(all.filter((tb) => tb.kind === 'table'));
   const out: string[] = [`-- ${d.label} dump ${new Date().toISOString()}`, ''];
+  const schemas = new Set(d.createSchema ? all.filter((tb) => tb.name.includes('.')).map((tb) => tb.name.slice(0, tb.name.indexOf('.'))) : []);
+  for (const s of schemas) out.push(endStmt(d.createSchema!(s)), '');
   for (const tb of tables) {
     onProgress?.(t('Reading {table}…', { table: tb.name }));
     out.push(`-- ${tb.name}`, endStmt(tb.sql ?? ''));
-    const { columns, rows } = await readAll(c, tb.name, { onPage: (n) => onProgress?.(tp(n, '{table}: {n} row', '{table}: {n} rows', { table: tb.name })), ident: identityOf(d, tb) });
+    const { columns, rows } = await readAll(c, tb, { onPage: (n) => onProgress?.(tp(n, '{table}: {n} row', '{table}: {n} rows', { table: tb.name })) }, copyColumns(tb));
     const wrap = d.dumpIdentity?.(tb.name, tb.columns ?? []) ?? { before: [], after: [] };
     if (rows.length) out.push(...wrap.before.map(endStmt));
     const head = `INSERT INTO ${d.qt(tb.name)} (${columns.map(d.q).join(', ')}) VALUES`;
@@ -599,99 +683,31 @@ export async function dumpSql(c: Connection, onProgress?: (msg: string) => void,
     if (rows.length) out.push(...wrap.after.map(endStmt));
     out.push('');
   }
-  for (const v of all.filter((tb) => tb.kind === 'view')) out.push(`-- view ${v.name}`, endStmt(v.sql ?? ''), '');
+  for (const v of orderViews(all.filter((tb) => tb.kind === 'view'))) out.push(`-- view ${v.name}`, endStmt(v.sql ?? ''), '');
   return out.join('\n');
 }
 
 const endStmt = (s: string) => (s.trim().endsWith(';') ? s.trim() : `${s.trim()};`);
 
-/** Split a script at top-level semicolons, honouring quotes, comments and $$ bodies. */
-export function splitSql(script: string): string[] {
-  const out: string[] = [];
-  let cur = '';
-  let i = 0;
-  const n = script.length;
-  while (i < n) {
-    const ch = script[i];
-    const next = script[i + 1];
-    if (ch === "'" || ch === '"' || ch === '`') {
-      let j = i + 1;
-      while (j < n) {
-        if (script[j] === ch) {
-          if (script[j + 1] === ch) { j += 2; continue; }
-          break;
-        }
-        j++;
-      }
-      cur += script.slice(i, j + 1);
-      i = j + 1;
-    } else if (ch === '$' && /^\$(?:[A-Za-z_]\w*)?\$/.test(script.slice(i, i + 64))) {
-      const tag = /^\$(?:[A-Za-z_]\w*)?\$/.exec(script.slice(i, i + 64))![0];
-      const end = script.indexOf(tag, i + tag.length);
-      const e = end < 0 ? n : end + tag.length;
-      cur += script.slice(i, e);
-      i = e;
-    } else if (ch === '-' && next === '-') {
-      const j = script.indexOf('\n', i);
-      i = j < 0 ? n : j + 1;
-      cur += '\n';
-    } else if (ch === '/' && next === '*') {
-      const j = script.indexOf('*/', i + 2);
-      i = j < 0 ? n : j + 2;
-      cur += ' ';
-    } else if (ch === ';') {
-      if (cur.trim()) out.push(cur.trim());
-      cur = '';
-      i++;
-    } else {
-      cur += ch;
-      i++;
-    }
-  }
-  if (cur.trim()) out.push(cur.trim());
-  return out;
-}
-
-/** Offsets of the top-level `;` in a script (quotes, comments and $$ bodies skipped). */
-function separators(script: string): number[] {
-  const out: number[] = [];
-  const n = script.length;
-  for (let i = 0; i < n; i++) {
-    const ch = script[i], next = script[i + 1];
-    if (ch === "'" || ch === '"' || ch === '`') {
-      let j = i + 1;
-      while (j < n && !(script[j] === ch && script[j + 1] !== ch)) j += script[j] === ch ? 2 : 1;
-      i = j;
-    } else if (ch === '$' && /^\$(?:[A-Za-z_]\w*)?\$/.test(script.slice(i, i + 64))) {
-      const tag = /^\$(?:[A-Za-z_]\w*)?\$/.exec(script.slice(i, i + 64))![0];
-      const end = script.indexOf(tag, i + tag.length);
-      i = end < 0 ? n : end + tag.length - 1;
-    } else if (ch === '-' && next === '-') {
-      const j = script.indexOf('\n', i);
-      i = j < 0 ? n : j;
-    } else if (ch === '/' && next === '*') {
-      const j = script.indexOf('*/', i + 2);
-      i = j < 0 ? n : j + 1;
-    } else if (ch === ';') out.push(i);
-  }
-  return out;
-}
+/** Split a script into the statements (SQL Server: GO batches) an import sends. */
+export const splitSql = (script: string, d: Dialect = BANGDB): string[] => splitScript(script, d.id);
 
 /**
  * The statement the cursor is in (for "run current statement"): the text
- * between the surrounding top-level semicolons. A cursor right after a `;`
- * or on a blank line after one belongs to the statement before it.
+ * between the surrounding separators. A cursor right after a `;` or on a
+ * blank line after one belongs to the statement before it.
  */
-export function statementAt(script: string, cursor: number): { text: string; start: number; end: number } {
-  const seps = separators(script);
+export function statementAt(script: string, cursor: number, d: Dialect = BANGDB): { text: string; start: number; end: number } {
+  const cuts: [number, number][] = [];
+  splitStatements(script, d.id, cuts);
   const bounds: [number, number][] = [];
   let from = 0;
-  for (const s of seps) { bounds.push([from, s]); from = s + 1; }
+  for (const [a, b] of cuts) { bounds.push([from, a]); from = b; }
   bounds.push([from, script.length]);
-  const hasCode = ([a, b]: [number, number]) => splitSql(script.slice(a, b)).length > 0;
-  let k = bounds.findIndex(([a, b]) => cursor >= a && cursor <= b);
+  const hasCode = ([a, b]: [number, number]) => splitStatements(script.slice(a, b), d.id).length > 0;
+  let k = bounds.findIndex(([, b]) => cursor <= b);
   if (k < 0) k = bounds.length - 1;
-  if (k > 0 && cursor === bounds[k][0] && hasCode(bounds[k - 1])) k--; // just after the `;`
+  if (k > 0 && cursor <= bounds[k][0] && hasCode(bounds[k - 1])) k--; // in or just after the separator
   if (!hasCode(bounds[k])) {
     // blank/comment-only piece: take the nearest statement before, else after
     let j = k - 1;
@@ -706,9 +722,15 @@ export function statementAt(script: string, cursor: number): { text: string; sta
   return { text, start: a + lead, end: a + lead + text.length };
 }
 
-/** Statements an import skips: SQLite dump boilerplate and transaction control. */
-const SKIP = /^(PRAGMA\s+foreign_keys|BEGIN|COMMIT|END|ROLLBACK|START\s+TRANSACTION)\b/i;
-const SKIP_BANGDB = /^(PRAGMA|BEGIN|COMMIT|END|ROLLBACK|START\s+TRANSACTION)\b/i;
+/** Transaction control, which an import leaves out because every batch is a transaction already. */
+const TX = /^(BEGIN(\s+(TRAN|TRANSACTION|WORK|DEFERRED|IMMEDIATE|EXCLUSIVE|ISOLATION|READ)\b[\s\S]*)?|START\s+TRANSACTION\b[\s\S]*|(COMMIT|END|ROLLBACK)(\s+(TRAN|TRANSACTION|WORK)(\s+\w+)?)?)$/i;
+/** Other dump boilerplate. MySQL: locks and saved session variables only work on the connection that set them. */
+const BOILERPLATE: Partial<Record<Dialect['id'], RegExp>> = {
+  bangdb: /^PRAGMA\b/i,
+  sqlite: /^PRAGMA\s+foreign_keys\b/i,
+  mysql: /^((UN)?LOCK\s+TABLES\b|(\/\*!\d*\s*)?SET\s+[^;]*@(OLD_|saved_))/i
+};
+const skipped = (s: string, d: Dialect) => TX.test(s) || !!BOILERPLATE[d.id]?.test(s);
 
 export interface ScriptProgress { done: number; total: number; error?: string; failedSql?: string }
 
@@ -718,7 +740,13 @@ export interface ScriptProgress { done: number; total: number; error?: string; f
  * SQL Server's SET IDENTITY_INSERT … ON/OFF pairs stay in one chunk.
  */
 export async function runScript(c: Connection, script: string, onProgress?: (p: ScriptProgress) => void, chunkBytes = 256 * 1024, shouldStop?: () => boolean): Promise<ScriptProgress> {
-  const stmts = splitSql(script).filter((s) => !(c.db ? SKIP : SKIP_BANGDB).test(s));
+  const d = dialectOf(c);
+  if (d.id === 'postgres' && /^COPY\s[^;]+\sFROM\s+stdin\b/im.test(script)) {
+    return { done: 0, total: 0, error: t('This dump loads its rows with COPY … FROM stdin, which only psql can run. Create it with "pg_dump --inserts" instead.') };
+  }
+  // pg_dump brackets its output with these psql commands
+  const text = d.id === 'postgres' ? script.replace(/^\\(un)?restrict .*$/gm, '') : script;
+  const stmts = splitSql(text, d).filter((s) => !skipped(s, d));
   const p: ScriptProgress = { done: 0, total: stmts.length };
   let i = 0;
   while (i < stmts.length) {
@@ -727,12 +755,12 @@ export async function runScript(c: Connection, script: string, onProgress?: (p: 
     let size = 0;
     let identity = false;
     while (i < stmts.length && (chunk.length === 0 || identity || size + stmts[i].length < chunkBytes)) {
-      if (/^SET\s+IDENTITY_INSERT\b[\s\S]*\bON$/i.test(stmts[i])) identity = true;
-      if (/^SET\s+IDENTITY_INSERT\b[\s\S]*\bOFF$/i.test(stmts[i])) identity = false;
+      if (/^SET\s+IDENTITY_INSERT\b[\s\S]*\bON\s*;?$/i.test(stmts[i])) identity = true;
+      if (/^SET\s+IDENTITY_INSERT\b[\s\S]*\bOFF\s*;?$/i.test(stmts[i])) identity = false;
       size += stmts[i].length + 2;
       chunk.push(stmts[i++]);
     }
-    const r = c.db ? await execStatements(c, chunk) : await goQuery(c, `BEGIN;\n${chunk.join(';\n')};\nCOMMIT;`, undefined, { mode: 'exec' });
+    const r = c.db ? await execStatements(c, chunk) : await goQuery(c, `BEGIN;\n${chunk.join(';\n')};\nCOMMIT;`, undefined, { mode: 'exec' }, { timeoutMs: LONG_TIMEOUT });
     if (!r.ok) {
       const at = (r.data as { statement?: number } | null)?.statement;
       p.error = errorText(r);
@@ -774,13 +802,13 @@ export async function bulkInsert(c: Connection, table: string, docs: Record<stri
   docs.forEach((doc) => Object.keys(doc).forEach((k) => { if (!cols.includes(k)) cols.push(k); }));
   const p: BulkProgress = { done: 0, total: docs.length, inserted: 0 };
   if (!cols.length) return { ...p, error: t('No columns') };
-  // SQL Server takes at most 2100 parameters and 1000 rows per VALUES
-  const batch = Math.max(1, Math.min(opts.batch ?? 200, d.id === 'mssql' ? Math.floor(2000 / cols.length) : 1000));
+  // SQL Server takes at most 1000 rows per VALUES
+  const batch = Math.max(1, Math.min(opts.batch ?? 200, 1000, Math.floor((d.maxParams ?? Infinity) / cols.length)));
   for (let i = 0; i < docs.length; i += batch) {
     if (opts.shouldStop?.()) break;
     const part = docs.slice(i, i + batch);
     const { sql, args } = insertBatchSql(table, cols, part.map((doc) => cols.map((k) => (k in doc ? doc[k] : null))), opts.mode, d);
-    const r = await goQuery(c, sql, args, { mode: 'exec' });
+    const r = await goQuery(c, sql, args, { mode: 'exec' }, { timeoutMs: LONG_TIMEOUT });
     if (!r.ok) {
       p.error = `rows ${i + 1}–${i + part.length}: ${errorText(r)}`;
       opts.onProgress?.({ ...p });
@@ -793,10 +821,39 @@ export async function bulkInsert(c: Connection, table: string, docs: Record<stri
   return p;
 }
 
+/**
+ * Match the column names of an import to the table's (exactly, else ignoring
+ * case): name in the file → column, computed columns, and names of no column.
+ */
+export function importColumns(keys: string[], columns: ColumnInfo[]): { target: Map<string, string>; computed: string[]; unknown: string[] } {
+  const exact = new Map(columns.map((c) => [c.name, c]));
+  const loose = new Map(columns.map((c) => [c.name.toLowerCase(), c]));
+  const target = new Map<string, string>();
+  const computed: string[] = [];
+  const unknown: string[] = [];
+  for (const k of keys) {
+    const c = exact.get(k) ?? loose.get(k.toLowerCase());
+    if (!c) unknown.push(k);
+    else if (c.generated !== undefined) computed.push(k);
+    else target.set(k, c.name);
+  }
+  return { target, computed, unknown };
+}
+
+const IDENT = '(?:"(?:[^"]|"")+"|\\[[^\\]]+\\]|`[^`]+`|[^\\s("`[]+)';
+/** A table's CREATE TABLE / CREATE INDEX statements renamed for a copy (BangDB, SQLite). */
+export function copyDdl(sql: string, to: string, d: Dialect): string[] {
+  const table = new RegExp(`^CREATE\\s+TABLE\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?${IDENT}`, 'i');
+  const index = new RegExp(`^CREATE\\s+(UNIQUE\\s+)?INDEX\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?(${IDENT})\\s+ON\\s+${IDENT}`, 'i');
+  return splitSql(sql, d).filter((s) => table.test(s) || index.test(s)).map((s) => s
+    .replace(table, () => `CREATE TABLE ${d.qt(to)}`)
+    .replace(index, (_m, u, name: string) => `CREATE ${u ? 'UNIQUE ' : ''}INDEX ${d.q(`${name.replace(/^["[`]|["\]`]$/g, '')}_${to}`)} ON ${d.qt(to)}`));
+}
+
 /** Error message of a failed answer ({"error","code"}). */
 export function errorText(r: ApiResult): string {
   if (r.error) return r.error;
   const d = r.data as { error?: string; code?: string } | null;
-  if (d && typeof d === 'object' && d.error) return d.error.replace(/^bangdb: /, '');
+  if (d && typeof d === 'object' && d.error) return t(d.error.replace(/^bangdb: /, '')); // the gateway's own messages have translations
   return `HTTP ${r.status} ${r.text.slice(0, 160)}`.trim();
 }

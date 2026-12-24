@@ -14,7 +14,7 @@ export type Identity =
   | { kind: 'pk'; columns: string[] }
   | null;
 
-export interface Maintenance { label: string; desc: string; sql: string | ((tables: string[]) => string[]); confirm?: boolean }
+export interface Maintenance { label: string; desc: string; sql: string | ((tables: string[], database: string) => string[]); confirm?: boolean }
 
 export interface Dialect {
   id: DialectId;
@@ -38,11 +38,19 @@ export interface Dialect {
   dropIndex(table: string, index: string): string;
   /** CREATE OR REPLACE for views, or null (DROP + CREATE). */
   replaceView: ((name: string, select: string) => string) | null;
-  /** Copy a table's structure and rows. */
-  copyTable?: (from: string, to: string) => string[];
+  /** Copy a table's structure and rows; `cols` names the columns to copy when some are generated. */
+  copyTable?: (from: string, to: string, cols?: string[]) => string[];
   /** SELECT … LIMIT/OFFSET (orderBy already quoted, may be empty). */
   page(select: string, orderBy: string, limit: number, offset: number): string;
   likeCI: string;
+  /** A column as text, for LIKE. */
+  asText(col: ColumnInfo): string;
+  /** SELECT expression for a column whose exact value the driver would lose; undefined: select it as it is. */
+  exact?: (col: ColumnInfo, ref: string) => string | undefined;
+  /** Most parameters one statement may have. */
+  maxParams?: number;
+  /** Create the schema of a "schema.table" name unless it exists (dumps). */
+  createSchema?: (schema: string) => string;
   autoIncrement(col: ColumnInfo): { typeSuffix: string; afterPk: string };
   explain: { plan: string; analyze?: string } | null;
   analyzeTable(table: string): string;
@@ -85,6 +93,31 @@ function stdLiteral(v: unknown, opts: { bool?: (b: boolean) => string; blob?: (h
 const limitOffset = (select: string, orderBy: string, limit: number, offset: number) =>
   `${select}${orderBy ? ` ORDER BY ${orderBy}` : ''} LIMIT ${limit} OFFSET ${offset}`;
 
+const insertSelect = (qt: (t: string) => string, q: (c: string) => string, from: string, to: string, cols?: string[]) => {
+  const list = cols?.map(q).join(', ');
+  return `INSERT INTO ${qt(to)}${list ? ` (${list})` : ''} SELECT ${list || '*'} FROM ${qt(from)}`;
+};
+/** INSERT … SELECT of a whole table, or of its `cols` only. */
+export const copyRowsSql = (d: Dialect, from: string, to: string, cols?: string[]) => insertSelect(d.qt, d.q, from, to, cols);
+
+/**
+ * DEFAULT value as typed by the user: numbers, quoted strings, NULL, keywords
+ * like CURRENT_TIMESTAMP, function calls and parenthesized expressions pass
+ * through; bare words become string literals.
+ */
+export function defaultSql(v: string): string {
+  if (/^[-+]?\d+(\.\d+)?([eE][-+]?\d+)?$/.test(v)) return v;
+  // optionally with a PostgreSQL cast, as it reports existing defaults: 'new'::character varying
+  if (/^([nbx]?'([^']|'')*'|\(.*\)|[\w.]+\(.*\)|\w+)(::[\w ."[\](),]+)$/is.test(v)) return v;
+  if (/^[nbx]?'([^']|'')*'$/i.test(v) || /^\(.*\)$/s.test(v) || /^[\w.]+\(.*\)$/s.test(v)) return v;
+  if (/^(NULL|TRUE|FALSE|CURRENT_TIMESTAMP|CURRENT_DATE|CURRENT_TIME)$/i.test(v)) return v.toUpperCase();
+  return `'${v.replace(/'/g, "''")}'`;
+}
+
+/** The DEFAULT of an altered column: as the database reported it, or as typed when it was changed. */
+const newDefault = (c: ColumnInfo, prev: ColumnInfo) => (c.default?.trim() ? (c.default === prev.default ? c.default : defaultSql(c.default.trim())) : '');
+const unchanged = (c: ColumnInfo, p: ColumnInfo) => (c.decl ?? '') === (p.decl ?? '') && !!c.notNull === !!p.notNull && (c.default ?? '') === (p.default ?? '');
+
 export const BANGDB: Dialect = {
   id: 'bangdb', label: 'BangDB',
   q: dq, qt: dq,
@@ -102,6 +135,8 @@ export const BANGDB: Dialect = {
   replaceView: null,
   page: limitOffset,
   likeCI: 'LIKE',
+  asText: (c) => dq(c.name),
+  maxParams: 32000,
   autoIncrement: () => ({ typeSuffix: '', afterPk: ' AUTOINCREMENT' }),
   explain: { plan: 'EXPLAIN ', analyze: 'EXPLAIN ANALYZE ' },
   analyzeTable: (t) => `ANALYZE ${dq(t)}`,
@@ -149,16 +184,19 @@ export const POSTGRES: Dialect = {
     const T = POSTGRES.qt(t), C = dq(c.name);
     if ((c.decl ?? '') !== (p.decl ?? '')) out.push(`ALTER TABLE ${T} ALTER COLUMN ${C} TYPE ${c.decl} USING ${C}::${c.decl}`);
     if (!!c.notNull !== !!p.notNull) out.push(`ALTER TABLE ${T} ALTER COLUMN ${C} ${c.notNull ? 'SET' : 'DROP'} NOT NULL`);
-    if ((c.default ?? '') !== (p.default ?? '')) out.push(c.default?.trim() ? `ALTER TABLE ${T} ALTER COLUMN ${C} SET DEFAULT ${c.default}` : `ALTER TABLE ${T} ALTER COLUMN ${C} DROP DEFAULT`);
+    if ((c.default ?? '') !== (p.default ?? '')) out.push(c.default?.trim() ? `ALTER TABLE ${T} ALTER COLUMN ${C} SET DEFAULT ${newDefault(c, p)}` : `ALTER TABLE ${T} ALTER COLUMN ${C} DROP DEFAULT`);
     return out;
   },
   renameTable: (t, to) => `ALTER TABLE ${POSTGRES.qt(t)} RENAME TO ${dq(to.includes('.') ? to.slice(to.indexOf('.') + 1) : to)}`,
   renameColumn: (t, a, b) => `ALTER TABLE ${POSTGRES.qt(t)} RENAME COLUMN ${dq(a)} TO ${dq(b)}`,
   dropIndex: (_t, i) => `DROP INDEX ${POSTGRES.qt(i)}`,
   replaceView: (n, s) => `CREATE OR REPLACE VIEW ${POSTGRES.qt(n)} AS ${s}`,
-  copyTable: (a, b) => [`CREATE TABLE ${POSTGRES.qt(b)} (LIKE ${POSTGRES.qt(a)} INCLUDING ALL)`, `INSERT INTO ${POSTGRES.qt(b)} SELECT * FROM ${POSTGRES.qt(a)}`],
+  copyTable: (a, b, cols) => [`CREATE TABLE ${POSTGRES.qt(b)} (LIKE ${POSTGRES.qt(a)} INCLUDING ALL)`, insertSelect(POSTGRES.qt, dq, a, b, cols)],
   page: limitOffset,
   likeCI: 'ILIKE',
+  asText: (c) => (/^(text|(var)?char\b[^[]*)$/i.test(c.decl ?? '') ? dq(c.name) : `CAST(${dq(c.name)} AS text)`),
+  maxParams: 65535,
+  createSchema: (s) => `CREATE SCHEMA IF NOT EXISTS ${dq(s)}`,
   autoIncrement: () => ({ typeSuffix: ' GENERATED BY DEFAULT AS IDENTITY', afterPk: '' }),
   explain: { plan: 'EXPLAIN ', analyze: 'EXPLAIN ANALYZE ' },
   analyzeTable: (t) => `ANALYZE ${POSTGRES.qt(t)}`,
@@ -166,7 +204,7 @@ export const POSTGRES: Dialect = {
     { label: 'ANALYZE', desc: tx('Refreshes statistics for all tables'), sql: 'ANALYZE' },
     { label: 'VACUUM', desc: tx('Cleans up dead rows so their space can be reused'), sql: 'VACUUM' },
     { label: 'VACUUM FULL', desc: tx('Rewrites tables to return space to the OS (locks tables)'), sql: 'VACUUM FULL', confirm: true },
-    { label: 'REINDEX', desc: tx('Rebuilds the indexes of the current database'), sql: 'REINDEX DATABASE CURRENT_DATABASE', confirm: true }
+    { label: 'REINDEX', desc: tx('Rebuilds the indexes of the current database'), sql: (_t, db) => [`REINDEX DATABASE ${dq(db)}`], confirm: true }
   ],
   literal: (v) => stdLiteral(v, { bool: (b) => (b ? 'TRUE' : 'FALSE'), blob: (h) => `'\\x${h}'::bytea` }),
   dumpIdentity: (t, cols) => ({
@@ -189,14 +227,30 @@ export const MYSQL: Dialect = {
   collations: ['utf8mb4_general_ci', 'utf8mb4_unicode_ci', 'utf8mb4_bin', 'utf8mb4_0900_ai_ci'],
   storage: false,
   addColumn: { unique: true, check: true, references: true, keyword: 'ADD COLUMN' },
-  alterColumn: (t, c) => [`ALTER TABLE ${bq(t)} MODIFY COLUMN ${bq(c.name)} ${c.decl}${c.notNull ? ' NOT NULL' : ' NULL'}${c.autoinc ? ' AUTO_INCREMENT' : ''}${c.default?.trim() ? ` DEFAULT ${c.default}` : ''}`],
+  // MODIFY replaces the whole definition: whatever is not repeated is lost
+  alterColumn: (t, c, p) => {
+    if (unchanged(c, p)) return [];
+    const def = newDefault(c, p);
+    const text = /char|text|enum|set/i.test(c.decl ?? '');
+    const clauses = [
+      c.collate && text ? `COLLATE ${c.collate}` : '',
+      c.generated ? `GENERATED ALWAYS AS ${c.generated}` : '',
+      c.notNull ? 'NOT NULL' : c.generated ? '' : 'NULL',
+      c.autoinc ? 'AUTO_INCREMENT' : '',
+      def ? `DEFAULT ${def}` : '',
+      c.onUpdate ? `ON UPDATE ${c.onUpdate}` : '',
+      c.comment ? `COMMENT ${MYSQL.literal(c.comment)}` : ''
+    ].filter(Boolean);
+    return [`ALTER TABLE ${bq(t)} MODIFY COLUMN ${bq(c.name)} ${[c.decl, ...clauses].join(' ')}`];
+  },
   renameTable: (t, to) => `RENAME TABLE ${bq(t)} TO ${bq(to)}`,
   renameColumn: (t, a, b) => `ALTER TABLE ${bq(t)} RENAME COLUMN ${bq(a)} TO ${bq(b)}`,
   dropIndex: (t, i) => `DROP INDEX ${bq(i)} ON ${bq(t)}`,
   replaceView: (n, s) => `CREATE OR REPLACE VIEW ${bq(n)} AS ${s}`,
-  copyTable: (a, b) => [`CREATE TABLE ${bq(b)} LIKE ${bq(a)}`, `INSERT INTO ${bq(b)} SELECT * FROM ${bq(a)}`],
+  copyTable: (a, b, cols) => [`CREATE TABLE ${bq(b)} LIKE ${bq(a)}`, insertSelect(bq, bq, a, b, cols)],
   page: limitOffset,
   likeCI: 'LIKE',
+  asText: (c) => bq(c.name),
   autoIncrement: () => ({ typeSuffix: ' AUTO_INCREMENT', afterPk: '' }),
   explain: { plan: 'EXPLAIN ', analyze: 'EXPLAIN ANALYZE ' },
   analyzeTable: (t) => `ANALYZE TABLE ${bq(t)}`,
@@ -222,7 +276,7 @@ export const MSSQL: Dialect = {
   collations: ['Korean_Wansung_CI_AS', 'Latin1_General_CI_AS', 'Latin1_General_BIN2'],
   storage: false,
   addColumn: { unique: true, check: true, references: true, keyword: 'ADD' },
-  alterColumn: (t, c) => [`ALTER TABLE ${MSSQL.qt(t)} ALTER COLUMN ${sq(c.name)} ${c.decl}${c.notNull ? ' NOT NULL' : ' NULL'}`],
+  alterColumn: (t, c, p) => (unchanged(c, p) ? [] : [`ALTER TABLE ${MSSQL.qt(t)} ALTER COLUMN ${sq(c.name)} ${c.decl}${c.collate && /char|text/i.test(c.decl ?? '') ? ` COLLATE ${c.collate}` : ''}${c.notNull ? ' NOT NULL' : ' NULL'}`]),
   renameTable: (t, to) => `EXEC sp_rename '${t.replace(/'/g, "''")}', '${to.replace(/'/g, "''")}'`,
   renameColumn: (t, a, b) => `EXEC sp_rename '${`${t}.${a}`.replace(/'/g, "''")}', '${b.replace(/'/g, "''")}', 'COLUMN'`,
   dropIndex: (t, i) => `DROP INDEX ${sq(i)} ON ${MSSQL.qt(t)}`,
@@ -230,6 +284,18 @@ export const MSSQL: Dialect = {
   copyTable: (a, b) => [`SELECT * INTO ${MSSQL.qt(b)} FROM ${MSSQL.qt(a)}`],
   page: (select, orderBy, limit, offset) => `${select} ORDER BY ${orderBy || '(SELECT NULL)'} OFFSET ${offset} ROWS FETCH NEXT ${limit} ROWS ONLY`,
   likeCI: 'LIKE',
+  asText: (c) => (/char/i.test(c.decl ?? '') ? sq(c.name) : /^(geography|geometry)$/i.test(c.decl ?? '') ? `${sq(c.name)}.ToString()` : `CAST(${sq(c.name)} AS nvarchar(max))`),
+  // the driver reads decimals as floating point, converts datetimeoffset to UTC and gives CLR types as bytes
+  exact: (c, ref) => {
+    const decl = (c.decl ?? '').toLowerCase();
+    if (Number(/^(?:decimal|numeric)\((\d+)/.exec(decl)?.[1] ?? 0) > 15) return `CONVERT(varchar(50), ${ref})`;
+    if (decl === 'money') return `CONVERT(varchar(30), ${ref}, 2)`;
+    if (decl.startsWith('datetimeoffset')) return `CONVERT(varchar(40), ${ref}, 121)`;
+    if (/^(geography|geometry|hierarchyid)$/.test(decl)) return `${ref}.ToString()`;
+    return undefined;
+  },
+  maxParams: 2000,
+  createSchema: (s) => `IF SCHEMA_ID(N'${s.replace(/'/g, "''")}') IS NULL EXEC(N'CREATE SCHEMA ${sq(s).replace(/'/g, "''")}')`,
   autoIncrement: () => ({ typeSuffix: ' IDENTITY(1,1)', afterPk: '' }),
   explain: null,
   analyzeTable: (t) => `UPDATE STATISTICS ${MSSQL.qt(t)}`,

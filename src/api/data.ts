@@ -89,6 +89,43 @@ export function csvToDocs(text: string, opts: { sep?: string; emptyAsNull?: bool
   });
 }
 
+/** Re-indent JSON text without touching its values (JSON.parse would round integers beyond 2^53). Throws on invalid JSON. */
+export function formatJson(text: string): string {
+  JSON.parse(text);
+  let out = '', depth = 0;
+  const line = () => `\n${'  '.repeat(depth)}`;
+  const tokens = text.match(JSON_TOKEN) ?? [];
+  tokens.forEach((t, i) => {
+    if (t === '{' || t === '[') {
+      depth++;
+      out += tokens[i + 1] === '}' || tokens[i + 1] === ']' ? t : t + line();
+    } else if (t === '}' || t === ']') {
+      depth--;
+      out += tokens[i - 1] === '{' || tokens[i - 1] === '[' ? t : line() + t;
+    } else if (t === ',') out += t + line();
+    else out += t === ':' ? ': ' : t;
+  });
+  return out;
+}
+
+/** JSON text without its insignificant whitespace; values stay as written. Throws on invalid JSON. */
+export function minifyJson(text: string): string {
+  JSON.parse(text);
+  return (text.match(JSON_TOKEN) ?? []).join('');
+}
+const JSON_TOKEN = /"(?:[^"\\]|\\.)*"|[{}[\],:]|[^\s{}[\],:"]+/g;
+
+/** Column names made unique: a JOIN may return "id" twice, and rows are shown as objects. */
+export function uniqueNames(names: string[]): string[] {
+  const seen = new Set<string>();
+  return names.map((n) => {
+    let u = n;
+    for (let i = 2; seen.has(u); i++) u = `${n} (${i})`;
+    seen.add(u);
+    return u;
+  });
+}
+
 /** Primary key of a document as BangDB returns it. */
 export function docKey(doc: Record<string, unknown>): string | undefined {
   const v = doc._pk ?? doc.pk ?? doc.key ?? doc._id;
