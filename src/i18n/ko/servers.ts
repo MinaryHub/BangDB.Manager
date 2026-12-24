@@ -264,7 +264,6 @@ const ko: Record<string, string> = {
   "Raw stats (GET /v1/stats)": "원본 통계 (GET /v1/stats)",
   "Features not exposed by the HTTP API (online backup file, replication, encryption keys, integrity check) are available through the bangdb CLI on the server (.backup, .check, -replica-of).": "HTTP API로 제공되지 않는 기능(온라인 백업 파일, 복제, 암호화 키, 무결성 검사)은 서버의 bangdb CLI로 쓸 수 있습니다(.backup, .check, -replica-of).",
   "Run SQL script": "SQL 스크립트 실행",
-  "Semicolon-separated statements are grouped into batches of about 256KB, each run in one transaction. PRAGMA / BEGIN / COMMIT from a SQLite .dump are skipped. On failure only that batch is rolled back and execution stops.": "세미콜론으로 나뉜 문장을 약 256KB 단위로 묶어 묶음마다 트랜잭션 하나로 실행합니다. SQLite .dump의 PRAGMA / BEGIN / COMMIT은 건너뜁니다. 실패하면 그 묶음만 되돌리고 실행을 멈춥니다.",
   "(preview shows only the first 200KB)": "(미리 보기는 처음 200KB 만 표시)",
   "{done}/{total} statements run": "{done}/{total} 문장 실행",
   "Error while running the script": "스크립트 실행 중 오류가 났습니다",
@@ -286,5 +285,9 @@ const ko: Record<string, string> = {
   "A dump writes table definitions, indexes and rows plus all views into one SQL script (ordered by foreign keys). Restore it on a database of the same kind with \"Run SQL script\".": "덤프는 테이블 정의·인덱스·행과 모든 뷰를 SQL 스크립트 하나로 저장합니다(외래 키 순서). 같은 종류의 데이터베이스에서 \"SQL 스크립트 실행\"으로 복원하세요.",
   "Dump (.sql)": "덤프 (.sql)",
   "Raw info": "원본 정보",
+  'Semicolon-separated statements are grouped into chunks of about 256KB, each run in one transaction. The script\'s own transaction control and other dump boilerplate are skipped. On failure only that chunk is rolled back and execution stops.': '세미콜론으로 나뉜 문장을 약 256KB 단위로 묶어 묶음마다 트랜잭션 하나로 실행합니다. 스크립트 자체의 트랜잭션 명령과 덤프의 부속 명령은 건너뜁니다. 실패하면 그 묶음만 되돌리고 실행을 멈춥니다.',
+  'Batches (separated by GO, else by semicolons) are grouped into chunks of about 256KB, each run in one transaction. The script\'s own transaction control and other dump boilerplate are skipped. On failure only that chunk is rolled back and execution stops.': 'GO(없으면 세미콜론)로 나뉜 배치를 약 256KB 단위로 묶어 묶음마다 트랜잭션 하나로 실행합니다. 스크립트 자체의 트랜잭션 명령과 덤프의 부속 명령은 건너뜁니다. 실패하면 그 묶음만 되돌리고 실행을 멈춥니다.',
+  'This dump loads its rows with COPY … FROM stdin, which only psql can run. Create it with "pg_dump --inserts" instead.': '이 덤프는 psql 만 실행할 수 있는 COPY … FROM stdin 으로 행을 넣습니다. "pg_dump --inserts" 로 다시 만드세요.',
+  'The list needs at least one database': '목록에는 데이터베이스가 하나 이상 있어야 합니다',
 };
 export default ko;

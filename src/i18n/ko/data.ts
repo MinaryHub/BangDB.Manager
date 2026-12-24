@@ -166,5 +166,12 @@ const ko: Record<string, string> = {
   '(default {value})': '(기본값 {value})',
   '(default: NULL)': '(기본값: NULL)',
   "Columns ({n})": "컬럼 ({n})",
+  'generated': '생성됨',
+  'Canceled': '취소했습니다',
+  'The row no longer exists or was changed by someone else. Nothing was saved. Reload and try again.': '행이 이미 지워졌거나 다른 사람이 바꿨습니다. 아무것도 저장하지 않았습니다. 새로고침한 뒤 다시 시도하세요.',
+  'A transaction was still open at the end of this run, so it was rolled back. Send BEGIN … COMMIT in one run to keep the changes.': '실행이 끝났을 때 트랜잭션이 열려 있어 롤백했습니다. 변경을 남기려면 BEGIN … COMMIT 을 한 번에 실행하세요.',
+  'Session settings last for one run only. Put them in the same run as the statements that need them.': '세션 설정은 한 번 실행하는 동안만 유효합니다. 설정이 필요한 문장과 함께 실행하세요.',
+  'Decimal values with more than 15 digits are rounded by the SQL Server driver. CAST them to varchar to see every digit.': '15자리가 넘는 decimal 값은 SQL Server 드라이버가 반올림합니다. 모든 자리를 보려면 varchar 로 CAST 하세요.',
+  'Stop waiting; the gateway also cancels the statement in PostgreSQL, MySQL and SQL Server': '기다리지 않고 멈춥니다. PostgreSQL·MySQL·SQL Server 에서는 게이트웨이가 DB 의 실행도 취소합니다',
 };
 export default ko;

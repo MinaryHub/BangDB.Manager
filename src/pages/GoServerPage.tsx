@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { analyze, dumpSql, errorText, goHealth, goStats, runScript, splitSql, vacuum, type ScriptProgress } from '../api/goapi';
 import { downloadText } from '../api/data';
+import { dialectOf } from '../api/dialect';
 import type { ApiResult, Connection } from '../api/types';
 import { TopBar } from '../components/Layout';
 import { JsonOut, Modal, useConfirm, useToast } from '../components/ui';
@@ -110,10 +111,13 @@ export function ScriptModal({ conn, onClose }: { conn: Connection; onClose: () =
   const [text, setText] = useState('');
   const [prog, setProg] = useState<(ScriptProgress & { running: boolean }) | null>(null);
   const stop = useRef(false);
-  const n = text.trim() ? splitSql(text).length : 0;
+  const d = dialectOf(conn);
+  const n = useMemo(() => (text.trim() ? splitSql(text, d).length : 0), [text, d]);
   return (
     <Modal title={t('Run SQL script')} onClose={() => !prog?.running && onClose()} wide>
-      <p className="muted small">{t('Semicolon-separated statements are grouped into batches of about 256KB, each run in one transaction. PRAGMA / BEGIN / COMMIT from a SQLite .dump are skipped. On failure only that batch is rolled back and execution stops.')}</p>
+      <p className="muted small">{d.id === 'mssql'
+        ? t("Batches (separated by GO, else by semicolons) are grouped into chunks of about 256KB, each run in one transaction. The script's own transaction control and other dump boilerplate are skipped. On failure only that chunk is rolled back and execution stops.")
+        : t("Semicolon-separated statements are grouped into chunks of about 256KB, each run in one transaction. The script's own transaction control and other dump boilerplate are skipped. On failure only that chunk is rolled back and execution stops.")}</p>
       <div className="row wrap" style={{ marginBottom: 8 }}>
         <label className="btn sm">{t('Choose file')}<input type="file" accept=".sql,.txt" style={{ display: 'none' }} onChange={async (e) => { const f = e.target.files?.[0]; e.target.value = ''; if (f) setText(await f.text()); }} /></label>
         <span className="small muted">{n ? `${tp(n, '{n} statement', '{n} statements')} · ${(text.length / 1024).toFixed(0)} KB` : ''}</span>

@@ -1,8 +1,8 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { setFetchImpl } from './http';
 import { afterKeySql, countWhere, dumpSql, keysetOf, readAll } from './goapi';
-import { BANGDB, MSSQL, POSTGRES, identityOf } from './dialect';
-import type { Connection, GoTableInfo } from './types';
+import { BANGDB, MSSQL, MYSQL, POSTGRES, identityOf, type Dialect } from './dialect';
+import type { ColumnInfo, Connection, GoTableInfo } from './types';
 // A fake gateway answering /gw/query from a real in-memory SQLite database
 // (node:sqlite, loaded past the bundler, which does not know the module).
 interface Stmt { columns(): { name: string }[]; all(): Record<string, unknown>[]; run(): unknown }
@@ -58,9 +58,19 @@ describe('keyset paging', () => {
     expect(keysetOf({ kind: 'ctid' }, POSTGRES)).toBeNull();
   });
 
+  it('is not used for keys that sort differently from how a literal compares', () => {
+    const by = (d: Dialect, decl: string) => !!keysetOf({ kind: 'pk', columns: ['k'] }, d, [{ name: 'k', decl } as ColumnInfo]);
+    expect(['bigint', 'nvarchar(20)', 'uniqueidentifier', 'datetime2(7)'].map((x) => by(MSSQL, x))).toEqual([true, true, true, true]);
+    expect(['varchar(20)', 'char(3)', 'float', 'decimal(20,2)'].map((x) => by(MSSQL, x))).toEqual([false, false, false, false]);
+    expect(['int unsigned', 'varchar(20)', 'datetime(6)'].map((x) => by(MYSQL, x))).toEqual([true, true, true]);
+    expect([`enum('z','a')`, `set('z','a')`, 'float', 'decimal(20,2)'].map((x) => by(MYSQL, x))).toEqual([false, false, false, false]);
+    expect(['uuid', 'numeric(20,2)', 'timestamp with time zone'].map((x) => by(POSTGRES, x))).toEqual([true, true, true]);
+    expect(by(POSTGRES, 'real')).toBe(false);
+  });
+
   it('reads every row once, in key order, without OFFSET (rowid table)', async () => {
     sent.length = 0;
-    const { columns, rows } = await readAll(conn, 'plain', { pageSize: 100, ident: identityOf(SQLITE, await info('plain')) });
+    const { columns, rows } = await readAll(conn, await info('plain'), { pageSize: 100 });
     expect(columns).toEqual(['id', 'v']);
     expect(rows.length).toBe(1234);
     expect(rows.map((r) => r[0])).toEqual(Array.from({ length: 1234 }, (_, i) => i * 3 + 1));
@@ -71,17 +81,17 @@ describe('keyset paging', () => {
   it('pages a composite primary key and honours a WHERE clause', async () => {
     const ident = identityOf(SQLITE, await info('pair'));
     expect(ident).toEqual({ kind: 'pk', columns: ['a', 'b'] });
-    const all = await readAll(conn, 'pair', { pageSize: 50, ident });
+    const all = await readAll(conn, await info('pair'), { pageSize: 50 });
     expect(all.rows.length).toBe(530);
     expect(new Set(all.rows.map((r) => `${r[0]}/${r[1]}`)).size).toBe(530);
-    const some = await readAll(conn, 'pair', { pageSize: 20, ident, where: "a = 'k3' OR v LIKE 'x1%'" });
+    const some = await readAll(conn, await info('pair'), { pageSize: 20, where: "a = 'k3' OR v LIKE 'x1%'" });
     const expected = Array.from({ length: 530 }, (_, i) => i).filter((i) => i % 7 === 3 || String(i).startsWith('1'));
     expect(some.rows.map((r) => r[1]).sort((x, y) => Number(x) - Number(y))).toEqual(expected);
   });
 
   it('falls back to OFFSET without a key', async () => {
     sent.length = 0;
-    const { rows } = await readAll(conn, 'nokey', { pageSize: 100 });
+    const { rows } = await readAll(conn, await info('nokey'), { pageSize: 100 });
     expect(rows.length).toBe(260);
     expect(sent.some((s) => /OFFSET 200/.test(s))).toBe(true);
   });

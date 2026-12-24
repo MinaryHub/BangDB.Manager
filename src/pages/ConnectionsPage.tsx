@@ -7,7 +7,7 @@ import { gw, gwSqliteFiles } from '../api/gateway';
 import { DEFAULT_ENDPOINTS, GO_KEYS, REST_KEYS } from '../api/endpoints';
 import type { AuthMode, Connection, DbParams, EndpointDef, EndpointKey, HttpMethod, ServerKind } from '../api/types';
 import { TopBar } from '../components/Layout';
-import { EmptyState, Field, Modal, describeResult, useConfirm, useToast } from '../components/ui';
+import { EmptyState, Field, Modal, describeResult, press, useConfirm, useToast } from '../components/ui';
 import { Icons, KindBadge } from '../components/kinds';
 import { isGatewayKind, newId, normalize, store, useConnections } from '../store/store';
 import { isElectron } from '../platform';
@@ -35,7 +35,7 @@ export default function ConnectionsPage() {
     });
     return () => { alive = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [connections.map((c) => c.id + c.baseUrl + JSON.stringify(c.db ?? null)).join('|')]);
+  }, [JSON.stringify(connections.map((c) => [c.id, c.baseUrl, c.db, c.gatewayToken, c.auth, c.useProxy, c.defaultDb, c.endpointOverrides]))]);
 
   return (
     <>
@@ -98,11 +98,14 @@ export const kindLabel = (k: ServerKind) => KIND_LABEL[k] ?? k;
 const DEFAULT_PORT: Partial<Record<ServerKind, number>> = { postgres: 5432, mysql: 3306, mssql: 1433, mongodb: 27017, redis: 6379 };
 const DEFAULT_USER: Partial<Record<ServerKind, string>> = { postgres: 'postgres', mysql: 'root', mssql: 'sa' };
 
+/** A connection string without its credentials. */
+export const maskUri = (uri: string) => uri.replace(/\/\/.*@/, '//***@').replace(/((?:^|[;?&])\s*(?:password|pwd)\s*=)("[^"]*"|'[^']*'|\{[^}]*\}|[^;&]*)/gi, '$1***');
+
 /** One line describing where a connection points. */
 export function connTarget(c: Connection): string {
   if (!c.db) return c.baseUrl;
   const d = c.db;
-  const where = d.uri ? d.uri.replace(/\/\/[^@/]*@/, '//***@') : c.kind === 'sqlite' ? d.file ?? '' : `${d.host || '127.0.0.1'}:${d.port || DEFAULT_PORT[c.kind] || ''}${d.database ? `/${d.database}` : ''}`;
+  const where = d.uri ? maskUri(d.uri) : c.kind === 'sqlite' ? d.file ?? '' : `${d.host || '127.0.0.1'}:${d.port || DEFAULT_PORT[c.kind] || ''}${d.database ? `/${d.database}` : ''}`;
   return `${where} · ${t('gateway {url}', { url: c.baseUrl || t('(this app server)') })}`;
 }
 const AUTH_LABEL: Record<AuthMode, string> = { none: tx('None'), apikey: tx('API key'), basic: tx('Basic'), login: tx('Login') };
@@ -162,11 +165,11 @@ function ConnectionForm({ initial, isNew, onClose, onSave }: { initial: Connecti
         <select value={c.kind} onChange={(e) => {
           const kind = e.target.value as ServerKind;
           if (isGatewayKind(kind)) {
-            up({ kind, baseUrl: isGatewayKind(c.kind) ? c.baseUrl : '', db: { ...(c.db ?? {}), port: DEFAULT_PORT[kind], user: DEFAULT_USER[kind] } });
+            up({ kind, baseUrl: isGatewayKind(c.kind) ? c.baseUrl : '', db: { host: c.db?.host, password: c.db?.password, ssl: c.db?.ssl, sslInsecure: c.db?.sslInsecure, port: DEFAULT_PORT[kind], user: DEFAULT_USER[kind] } });
             return;
           }
           const was = isGatewayKind(c.kind) || !c.baseUrl;
-          up({ kind, db: undefined, baseUrl: was ? (kind === 'go' ? 'http://192.168.0.10:18081' : 'http://192.168.0.10:18080') : c.baseUrl.replace(/:1808[01](\/|$)/, kind === 'go' ? ':18081$1' : ':18080$1'), useProxy: kind === 'rest' && isElectron, defaultDb: kind === 'rest' ? (!c.defaultDb || c.defaultDb === 'main' ? 'mydb' : c.defaultDb) : 'main' });
+          up({ kind, db: undefined, databases: [], baseUrl: was ? (kind === 'go' ? 'http://192.168.0.10:18081' : 'http://192.168.0.10:18080') : c.baseUrl.replace(/:1808[01](\/|$)/, kind === 'go' ? ':18081$1' : ':18080$1'), useProxy: kind === 'rest' && isElectron, defaultDb: kind === 'rest' ? (!c.defaultDb || c.defaultDb === 'main' ? 'mydb' : c.defaultDb) : 'main' });
           if (kind === 'go') upAuth({ mode: 'basic' });
         }}>
           <optgroup label="BangDB">
@@ -186,7 +189,7 @@ function ConnectionForm({ initial, isNew, onClose, onSave }: { initial: Connecti
         </select>
       </Field>
       <Field label={t('Name')}><input value={c.name} onChange={(e) => up({ name: e.target.value })} placeholder={gateway ? t('e.g. Production {kind}', { kind: kindLabel(c.kind) }) : t('e.g. Office BangDB')} /></Field>
-      {gateway && <GatewayFields c={c} up={up} />}
+      {gateway && <GatewayFields key={c.kind} c={c} up={up} />}
       {!gateway && <><Field label={c.kind === 'go' ? t('Server URL (bangdb -http address, default port 18081)') : t('Server URL (REST port, default 18080)')}><input className="mono" value={c.baseUrl} inputMode="url" onChange={(e) => up({ baseUrl: e.target.value })} placeholder={c.kind === 'go' ? 'http://192.168.0.10:18081' : 'http://192.168.0.10:18080'} /></Field>
       {c.kind === 'rest' && <Field label={t('Default database (BANGDB_DATABASE_NAME in bangdb.config)')}><input className="mono" value={c.defaultDb} onChange={(e) => up({ defaultDb: e.target.value })} placeholder="mydb" /></Field>}
       {c.kind === 'go' && (
@@ -244,6 +247,7 @@ function GatewayFields({ c, up }: { c: Connection; up: (p: Partial<Connection>) 
   const d = c.db ?? {};
   const set = (p: Partial<DbParams>) => up({ db: { ...d, ...p } });
   const [files, setFiles] = useState<{ root: string; files: { file: string; size: number }[] } | null>(null);
+  const [filesErr, setFilesErr] = useState('');
   const [useUri, setUseUri] = useState(!!d.uri);
   const native = Capacitor.isNativePlatform();
   const uriHint: Partial<Record<ServerKind, string>> = {
@@ -259,14 +263,15 @@ function GatewayFields({ c, up }: { c: Connection; up: (p: Partial<Connection>) 
           <Field label={t('SQLite file (path relative to the gateway\'s SQLITE_ROOT)')}>
             <div className="row">
               <input className="mono grow" value={d.file ?? ''} placeholder="app.db" onChange={(e) => set({ file: e.target.value })} />
-              <button className="btn sm" onClick={async () => { const r = await gwSqliteFiles(normalize(c)); if (r.ok) setFiles(r.data); }}>{t('Browse')}</button>
+              <button className="btn sm" onClick={async () => { const r = await gwSqliteFiles(normalize(c)); if (r.ok) setFiles(r.data); setFilesErr(r.ok ? '' : errorText(r)); }}>{t('Browse')}</button>
             </div>
           </Field>
+          {filesErr && <p className="danger small">{filesErr}</p>}
           {files && (
             <div className="card" style={{ padding: 8 }}>
               <div className="muted small">SQLITE_ROOT: <span className="mono">{files.root}</span> — {t('a file name that does not exist yet will be created')}</div>
               <div className="chips" style={{ marginTop: 6 }}>
-                {files.files.map((f) => <span key={f.file} className={`chip ${d.file === f.file ? 'on' : ''}`} onClick={() => set({ file: f.file })}>{f.file} <span className="muted">{fmtBytes(f.size)}</span></span>)}
+                {files.files.map((f) => <span key={f.file} className={`chip ${d.file === f.file ? 'on' : ''}`} {...press(() => set({ file: f.file }))}>{f.file} <span className="muted">{fmtBytes(f.size)}</span></span>)}
                 {!files.files.length && <span className="muted small">{t('No .db / .sqlite files')}</span>}
               </div>
             </div>
@@ -274,7 +279,7 @@ function GatewayFields({ c, up }: { c: Connection; up: (p: Partial<Connection>) 
         </>
       ) : (
         <>
-          <label className="check"><input type="checkbox" checked={useUri} onChange={(e) => { setUseUri(e.target.checked); if (!e.target.checked) set({ uri: undefined }); }} /> {t('Enter as a connection string (URI)')}</label>
+          <label className="check"><input type="checkbox" checked={useUri} onChange={(e) => { setUseUri(e.target.checked); set(e.target.checked ? { database: undefined } : { uri: undefined }); }} /> {t('Enter as a connection string (URI)')}</label>
           {useUri ? (
             <Field label={t('Connection string')}><input className="mono" value={d.uri ?? ''} placeholder={uriHint[c.kind]} onChange={(e) => set({ uri: e.target.value })} /></Field>
           ) : (

@@ -1,17 +1,18 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import {
-  ROWID, affinity, analyze, applyChanges, bulkInsert, countWhere, dropColumn, dropIndex, dropTable, dropView, dumpSql, errorText, execStatements,
-  goQuery, goRows, goTable, insertModes, pageSql, readAll, renameTable, type BulkProgress, type InsertMode, type RowChange, type RowRef
+  ROWID, affinity, analyze, applyChanges, bulkInsert, copyColumns, copyDdl, countWhere, dropColumn, dropIndex, dropTable, dropView, dumpSql, errorText, execStatements,
+  exportDocs, goQuery, goRows, goTable, importColumns, insertModes, pageSql, readAll, renameTable, writableColumns, type BulkProgress, type InsertMode, type RowChange, type RowRef
 } from '../api/goapi';
 import { csvToDocs, downloadText, parseDocuments, toCsv } from '../api/data';
-import { dialectOf, identityOf, viewSelect, type Dialect, type Identity } from '../api/dialect';
+import { copyRowsSql, dialectOf, identityOf, viewSelect, type Dialect, type Identity } from '../api/dialect';
 import type { ColumnInfo, Connection, GoQueryResponse, GoTableInfo } from '../api/types';
 import { DataGrid, type GridRow } from '../components/DataGrid';
 import { TopBar } from '../components/Layout';
 import { RowForm } from '../components/RowForm';
 import { AddColumnModal, AlterColumnModal, CreateIndexForm, CreateViewModal } from '../components/SchemaForms';
 import { DataTable, Modal, useConfirm, usePrompt, useToast } from '../components/ui';
+import { confirmLeave, useUnsavedGuard } from '../components/unsaved';
 import { useDbConnection } from '../store/store';
 import { t, tp } from '../i18n';
 
@@ -27,6 +28,7 @@ export default function GoTablePage() {
   // table nothing may run with the previous table's key columns
   const [loaded, setLoaded] = useState<{ at: string; info: GoTableInfo | null; err: string } | null>(null);
   const [counted, setCounted] = useState<{ at: string; n: number | undefined } | null>(null);
+  const [version, setVersion] = useState(0); // of the rows, as changed from the other tabs
   const at = `${db}/${table}`;
   const info = loaded?.at === at ? loaded.info : undefined;
   const infoErr = loaded?.at === at ? loaded.err : '';
@@ -40,6 +42,7 @@ export default function GoTablePage() {
   }, [conn, table, at]);
   const loadCount = useCallback(async () => { if (conn) { const n = await countWhere(conn, table); setCounted({ at, n }); } }, [conn, table, at]);
   useEffect(() => { loadInfo(); loadCount(); }, [loadInfo, loadCount]);
+  const rowsChanged = () => { loadCount(); setVersion((v) => v + 1); };
 
   if (!conn) return <div className="empty">{t('Connection not found.')}</div>;
   const d = dialectOf(conn);
@@ -56,7 +59,7 @@ export default function GoTablePage() {
           {isView && <span className="badge accent">{t('View')}</span>}
           {info?.store && <span className="badge accent">{info.store === 'memory' ? t('In-memory') : info.store === 'timeseries' ? t('Time series') : info.store}</span>}
           <span className="badge">{total === undefined ? '…' : tp(total, '{n} row', '{n} rows')}</span>
-          <button className="btn sm" onClick={() => nav(`${base}/query`, { state: { sql: d.page(`SELECT * FROM ${d.qt(table)}`, '', 100, 0) } })}>SQL</button>
+          <button className="btn sm" onClick={() => { if (confirmLeave()) nav(`${base}/query`, { state: { sql: d.page(`SELECT * FROM ${d.qt(table)}`, '', 100, 0) } }); }}>SQL</button>
         </>} />
       {info === null && <div className="card danger">{infoErr || t('Could not load table info.')}</div>}
       {info && (
@@ -64,10 +67,11 @@ export default function GoTablePage() {
           <div className="tabs">
             {tabs.map(([k, l]) => <button key={k} className={tab === k ? 'active' : ''} onClick={() => setTab(k)}>{l}</button>)}
           </div>
-          {tab === 'data' && <DataTab conn={conn} table={table} info={info} onChanged={loadCount} />}
-          {tab === 'structure' && <StructureTab conn={conn} table={table} info={info} base={base} onChanged={() => { loadInfo(); loadCount(); }} />}
+          {/* stays mounted, so that a look at another tab does not throw unsaved edits away */}
+          <div hidden={tab !== 'data'}><DataTab conn={conn} table={table} info={info} active={tab === 'data'} version={version} onChanged={loadCount} /></div>
+          {tab === 'structure' && <StructureTab conn={conn} table={table} info={info} base={base} onChanged={() => { loadInfo(); rowsChanged(); }} />}
           {tab === 'index' && <IndexTab conn={conn} table={table} info={info} onChanged={loadInfo} />}
-          {tab === 'transfer' && <TransferTab conn={conn} table={table} info={info} onChanged={loadCount} />}
+          {tab === 'transfer' && <TransferTab conn={conn} table={table} info={info} onChanged={rowsChanged} />}
           {tab === 'ddl' && <DdlTab conn={conn} table={table} info={info} base={base} onChanged={loadInfo} />}
         </div>
       )}
@@ -82,7 +86,7 @@ type TabProps = { conn: Connection; table: string; info: GoTableInfo; onChanged:
 interface PageState { where: string; search: string; orderBy?: string; desc: boolean; limit: number; offset: number }
 let newSeq = 0;
 
-function DataTab({ conn, table, info, onChanged }: TabProps) {
+function DataTab({ conn, table, info, active, version, onChanged }: TabProps & { active: boolean; version: number }) {
   const toast = useToast();
   const { confirm, confirmEl } = useConfirm();
   const isView = info.kind === 'view';
@@ -111,10 +115,11 @@ function DataTab({ conn, table, info, onChanged }: TabProps) {
     const parts: string[] = [];
     if (pg.where.trim()) parts.push(`(${pg.where.trim()})`);
     if (pg.search.trim()) {
-      const text = columns.filter((c) => ['TEXT', 'ANY'].includes(affinity(c)));
+      const searchable = columns.filter((c) => affinity(c) !== 'BLOB');
+      const text = searchable.filter((c) => ['TEXT', 'ANY'].includes(affinity(c)));
       const like = d.literal(`%${pg.search.trim()}%`);
-      const targets = text.length ? text : columns;
-      if (targets.length) parts.push(`(${targets.map((c) => `${d.q(c.name)} ${d.likeCI} ${like}`).join(' OR ')})`);
+      const targets = text.length ? text : searchable;
+      if (targets.length) parts.push(`(${targets.map((c) => `${d.asText(c)} ${d.likeCI} ${like}`).join(' OR ')})`);
     }
     return parts.join(' AND ');
   }, [pg.where, pg.search, columns, d]);
@@ -127,13 +132,14 @@ function DataTab({ conn, table, info, onChanged }: TabProps) {
   const load = useCallback(async () => {
     const my = ++loadSeq.current;
     setBusy(true);
-    const sql = pageSql(table, { where: cond, orderBy: pg.orderBy, desc: pg.desc, limit: pg.limit, offset: pg.offset }, isView ? false : ident ?? false, d);
+    const sql = pageSql(table, { where: cond, orderBy: pg.orderBy, desc: pg.desc, limit: pg.limit, offset: pg.offset }, isView ? false : ident ?? false, d, info.columns);
     const r = await goQuery(conn, sql, undefined, { limit: pg.limit });
     if (my !== loadSeq.current) return;
     setBusy(false);
     if (r.ok) { setData(r.data); setErr(''); } else { setData(null); setErr(errorText(r)); }
-  }, [conn, table, cond, pg.orderBy, pg.desc, pg.limit, pg.offset, isView, ident, d]);
-  useEffect(() => { load(); }, [load]);
+  }, [conn, table, cond, pg.orderBy, pg.desc, pg.limit, pg.offset, isView, ident, d, info]);
+  useEffect(() => { load(); }, [load, version]);
+  useEffect(() => () => { loadSeq.current++; }, []);
 
   const countSeq = useRef(0);
   const recount = useCallback(async () => {
@@ -141,7 +147,7 @@ function DataTab({ conn, table, info, onChanged }: TabProps) {
     const n = await countWhere(conn, table, cond);
     if (my === countSeq.current) setMatched(n);
   }, [conn, table, cond]);
-  useEffect(() => { setMatched(undefined); recount(); }, [recount]);
+  useEffect(() => { setMatched(undefined); recount(); }, [recount, version]);
   const refresh = () => { load(); recount(); };
 
   const rawRows = useMemo(() => (data ? goRows(data) : []), [data]);
@@ -169,12 +175,7 @@ function DataTab({ conn, table, info, onChanged }: TabProps) {
   const pending = nEdits + inserts.length + deleted.size;
   const reset = () => { setEdits({}); setInserts([]); setDeleted(new Set()); setSelected(new Set()); };
 
-  useEffect(() => {
-    if (!pending) return;
-    const h = (e: BeforeUnloadEvent) => { e.preventDefault(); e.returnValue = ''; };
-    window.addEventListener('beforeunload', h);
-    return () => window.removeEventListener('beforeunload', h);
-  }, [pending]);
+  useUnsavedGuard(pending);
 
   async function guard(): Promise<boolean> {
     return !pending || confirm(tp(pending, 'Discard {n} unsaved change and leave?', 'Discard {n} unsaved changes and leave?'), t('Discard')).then((ok) => { if (ok) reset(); return ok; });
@@ -229,7 +230,7 @@ function DataTab({ conn, table, info, onChanged }: TabProps) {
   }
 
   useEffect(() => {
-    const h = (e: KeyboardEvent) => { if ((e.ctrlKey || e.metaKey) && e.key === 's' && pending) { e.preventDefault(); saveAll(); } };
+    const h = (e: KeyboardEvent) => { if ((e.ctrlKey || e.metaKey) && e.key === 's' && active && pending) { e.preventDefault(); if (!saving) saveAll(); } };
     window.addEventListener('keydown', h);
     return () => window.removeEventListener('keydown', h);
   });
@@ -246,14 +247,14 @@ function DataTab({ conn, table, info, onChanged }: TabProps) {
   useEffect(() => {
     const h = (e: KeyboardEvent) => {
       const el = e.target as HTMLElement | null;
-      if (e.key !== '/' || e.ctrlKey || e.metaKey || e.altKey || el?.closest('input, textarea, select, [contenteditable="true"], .modal')) return;
+      if (!active || e.key !== '/' || e.ctrlKey || e.metaKey || e.altKey || el?.closest('input, textarea, select, [contenteditable="true"], .modal')) return;
       e.preventDefault();
       searchRef.current?.focus();
       searchRef.current?.select();
     };
     window.addEventListener('keydown', h);
     return () => window.removeEventListener('keydown', h);
-  }, []);
+  }, [active]);
 
   function sortBy(col: string) {
     if (pg.orderBy !== col) go({ orderBy: col, desc: false, offset: 0 });
@@ -314,7 +315,7 @@ function DataTab({ conn, table, info, onChanged }: TabProps) {
         </div>
       )}
       {form && (
-        <RowForm columns={columns} values={form.values} isNew={form.isNew} readOnly={readOnly}
+        <RowForm columns={columns} values={form.values} isNew={form.isNew} readOnly={readOnly} pending={!!form.key && !!edits[form.key]}
           title={form.isNew ? t('New row') : readOnly ? t('View row') : ident?.kind === 'pk' ? t('Edit row ({key})', { key: `${ident.columns.join(', ')} = ${JSON.parse(form.key!).join(', ')}` }) : t('Edit row ({key})', { key: `${ident?.kind === 'ctid' ? 'ctid' : 'rowid'} ${form.key}` })}
           onClose={() => setForm(null)}
           onSubmit={readOnly ? undefined : async (values) => {
@@ -326,13 +327,14 @@ function DataTab({ conn, table, info, onChanged }: TabProps) {
               }
               return ok;
             }
-            const ok = await commit([{ kind: 'update', ...refOf(form.key!), values }], t('Saved'));
+            // the form was opened with the row's unsaved grid edits: they are saved with it
+            const ok = await commit([{ kind: 'update', ...refOf(form.key!), values: { ...edits[form.key!], ...values } }], t('Saved'));
             if (ok) { setEdits((e) => { const n = { ...e }; delete n[form.key!]; return n; }); load(); }
             return ok;
           }}
           onDelete={readOnly || form.isNew ? undefined : async () => {
             const ok = await commit([{ kind: 'delete', ...refOf(form.key!) }], t('Row deleted'));
-            if (ok) { refresh(); onChanged(); }
+            if (ok) { setEdits((e) => { const n = { ...e }; delete n[form.key!]; return n; }); refresh(); onChanged(); }
             return ok;
           }}
           onDuplicate={readOnly ? undefined : (values) => setForm({ isNew: true, values })} />
@@ -386,10 +388,11 @@ function StructureTab({ conn, table, info, base, onChanged }: TabProps & { base:
                       {c.unique && <span className="badge">UNIQUE</span>}
                       {c.collate && <span className="badge">COLLATE {c.collate}</span>}
                       {c.default && <span className="badge mono">DEFAULT {c.default}</span>}
+                      {c.generated !== undefined && <span className="badge mono">GENERATED{c.generated ? ` ${c.generated}` : ''}</span>}
                     </div>
                   </td>
                   <td className="acts">
-                    {d.alterColumn && <button className="btn sm ghost" onClick={() => setAltering(c)}>{t('Edit')}</button>}
+                    {d.alterColumn && (c.generated === undefined || d.id === 'mysql') && <button className="btn sm ghost" onClick={() => setAltering(c)}>{t('Edit')}</button>}
                     <button className="btn sm ghost" onClick={async () => {
                       const to = await prompt(t('Rename column'), `${c.name} →`, c.name);
                       if (to && to !== c.name) run(d.renameColumn(table, c.name, to), t('Column renamed: {from} → {to}', { from: c.name, to }));
@@ -433,7 +436,7 @@ function StructureTab({ conn, table, info, base, onChanged }: TabProps & { base:
           <button className="btn sm" onClick={async () => {
             const to = await prompt(t('Duplicate table'), d.copyTable ? t('New table name (copies schema and data)') : t('New table name (schema from the definition SQL, data via INSERT … SELECT)'), `${table}_copy`);
             if (!to) return;
-            const stmts = d.copyTable ? d.copyTable(table, to) : [...copyDdl(info.sql ?? '', table, to, d), `INSERT INTO ${d.qt(to)} SELECT * FROM ${d.qt(table)}`];
+            const stmts = d.copyTable ? d.copyTable(table, to, copyColumns(info)) : [...copyDdl(info.sql ?? '', to, d), copyRowsSql(d, table, to, copyColumns(info))];
             if (await run(stmts, d.id === 'mssql' ? t('Duplicated as "{name}" (SELECT INTO in SQL Server does not copy constraints or indexes)', { name: to }) : t('Duplicated as "{name}"', { name: to }))) nav(`${base}/t/${encodeURIComponent(to)}`);
           }}>{t('Duplicate')}</button>
           <span className="grow" />
@@ -459,15 +462,6 @@ function StructureTab({ conn, table, info, base, onChanged }: TabProps & { base:
 function tableConstraints(sql: string): string[] {
   const create = sql.split(/;\s*\n/)[0];
   return create.split('\n').map((l) => l.trim().replace(/,$/, '')).filter((l) => /^(PRIMARY KEY|UNIQUE|CHECK|FOREIGN KEY|CONSTRAINT)\b/i.test(l));
-}
-
-/** The table's CREATE TABLE / CREATE INDEX statements renamed for a copy (BangDB, SQLite). */
-function copyDdl(sql: string, from: string, to: string, d: Dialect): string[] {
-  const esc = from.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return sql.split(/;\s*(?:\n|$)/).map((s) => s.trim()).filter(Boolean).map((s, i) => {
-    if (i === 0) return s.replace(new RegExp(`^CREATE TABLE\\s+("?${esc}"?)`, 'i'), `CREATE TABLE ${d.qt(to)}`);
-    return s.replace(new RegExp(`^CREATE (UNIQUE )?INDEX\\s+("?)([^"\\s]+)\\2\\s+ON\\s+("?${esc}"?)`, 'i'), (_m, u, _q, name) => `CREATE ${u ?? ''}INDEX ${d.q(`${name}_${to}`)} ON ${d.qt(to)}`);
-  });
 }
 
 // ---------------------------------------------------------------- indexes
@@ -529,12 +523,12 @@ function TransferTab({ conn, table, info, onChanged }: TabProps) {
         downloadText(`${table}-${stamp}.sql`, await dumpSql(conn, setExporting, [table]), 'application/sql');
       } else {
         const d = dialectOf(conn);
-        const { columns, rows } = await readAll(conn, table, { onPage: (n) => setExporting(tp(n, '{n} row read…', '{n} rows read…')), where, ident: identityOf(d, info) });
-        const docs = rows.map((r) => Object.fromEntries(columns.map((c, i) => [c, r[i]])));
-        if (fmt === 'csv') downloadText(`${table}-${stamp}.csv`, '﻿' + toCsv(docs), 'text/csv');
+        const { columns, rows } = await readAll(conn, info, { onPage: (n) => setExporting(tp(n, '{n} row read…', '{n} rows read…')), where });
+        const docs = exportDocs(columns, rows, info);
+        if (fmt === 'csv') downloadText(`${table}-${stamp}.csv`, '\ufeff' + toCsv(docs), 'text/csv');
         else if (fmt === 'json') downloadText(`${table}-${stamp}.json`, JSON.stringify(docs, null, 2));
         else if (fmt === 'jsonl') downloadText(`${table}-${stamp}.jsonl`, docs.map((x) => JSON.stringify(x)).join('\n'));
-        else downloadText(`${table}-${stamp}.sql`, rows.map((r) => `INSERT INTO ${d.qt(table)} (${columns.map(d.q).join(', ')}) VALUES (${r.map(d.literal).join(', ')});`).join('\n'), 'application/sql');
+        else downloadText(`${table}-${stamp}.sql`, insertScript(d, table, columns, rows, copyColumns(info)), 'application/sql');
         toast(tp(docs.length, '{n} row exported', '{n} rows exported'), 'ok');
       }
     } catch (e) { toast((e as Error).message, 'err'); } finally { setExporting(''); }
@@ -558,6 +552,13 @@ function TransferTab({ conn, table, info, onChanged }: TabProps) {
   );
 }
 
+/** One INSERT per row, leaving out the columns the database computes. */
+function insertScript(d: Dialect, table: string, columns: string[], rows: unknown[][], only?: string[]): string {
+  const at = columns.map((_, i) => i).filter((i) => !only || only.includes(columns[i]));
+  const head = `INSERT INTO ${d.qt(table)} (${at.map((i) => d.q(columns[i])).join(', ')}) VALUES`;
+  return rows.map((r) => `${head} (${at.map((i) => d.literal(r[i])).join(', ')});`).join('\n');
+}
+
 function ImportCard({ conn, table, info, onChanged }: TabProps) {
   const toast = useToast();
   const [text, setText] = useState('');
@@ -576,9 +577,8 @@ function ImportCard({ conn, table, info, onChanged }: TabProps) {
     } catch (e) { return { docs: [], kind: '', error: (e as Error).message }; }
   }, [text, emptyNull]);
 
-  const known = new Set((info.columns ?? []).map((c) => c.name.toLowerCase()));
   const keys = useMemo(() => { const s = new Set<string>(); parsed.docs.forEach((d) => Object.keys(d).forEach((k) => s.add(k))); return [...s]; }, [parsed.docs]);
-  const unknown = keys.filter((k) => !known.has(k.toLowerCase()));
+  const { target, computed, unknown } = importColumns(keys, info.columns ?? []);
 
   async function pick(e: React.ChangeEvent<HTMLInputElement>) {
     const f = e.target.files?.[0];
@@ -587,8 +587,9 @@ function ImportCard({ conn, table, info, onChanged }: TabProps) {
   }
 
   async function run() {
-    let docs = parsed.docs;
-    if (dropUnknown && unknown.length) docs = docs.map((d) => Object.fromEntries(Object.entries(d).filter(([k]) => known.has(k.toLowerCase()))));
+    const docs = parsed.docs.map((d) => Object.fromEntries(Object.entries(d)
+      .filter(([k]) => target.has(k) || (!dropUnknown && unknown.includes(k)))
+      .map(([k, v]) => [target.get(k) ?? k, v])));
     stop.current = false;
     setProg({ done: 0, total: docs.length, inserted: 0, running: true });
     const p = await bulkInsert(conn, table, docs, { mode, batch: 200, onProgress: (x) => setProg({ ...x, running: true }), shouldStop: () => stop.current });
@@ -611,12 +612,13 @@ function ImportCard({ conn, table, info, onChanged }: TabProps) {
         <label className="check" style={{ margin: 0 }}><input type="checkbox" checked={emptyNull} onChange={(e) => setEmptyNull(e.target.checked)} /> {t('Empty cells as NULL')}</label>
       </div>
       <textarea className="inp mono" style={{ width: '100%', minHeight: 120 }} value={text} spellCheck={false} onChange={(e) => setText(e.target.value)}
-        placeholder={`${(info.columns ?? []).filter((c) => !(c.pk && affinity(c) === 'INTEGER')).map((c) => c.name).join(',')}\n...`} />
+        placeholder={`${writableColumns(info.columns).filter((c) => !(c.pk && affinity(c) === 'INTEGER')).map((c) => c.name).join(',')}\n...`} />
       {parsed.error && <p className="danger small">{parsed.error}</p>}
       {parsed.docs.length > 0 && (
         <>
           <p className="small">{parsed.kind} · <b>{tp(parsed.docs.length, '{n} row', '{n} rows')}</b> · {tp(keys.length, '{n} column', '{n} columns')} — {t('preview (first 5 rows)')}</p>
           <DataTable rows={parsed.docs.slice(0, 5)} />
+          {computed.length > 0 && <p className="muted small">Left out, because the database computes them: {computed.join(', ')}</p>}
           {unknown.length > 0 && (
             <label className="check" style={{ marginTop: 8 }}><input type="checkbox" checked={dropUnknown} onChange={(e) => setDropUnknown(e.target.checked)} />
               <span className="warn small">{t('Skip columns not in the table: {columns}', { columns: unknown.join(', ') })}</span></label>

@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { Children, cloneElement, createContext, isValidElement, useCallback, useContext, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactElement, type ReactNode } from 'react';
 import type { ApiResult } from '../api/types';
 import { t, tp } from '../i18n';
 import { Icons } from './kinds';
@@ -45,16 +45,56 @@ export function describeResult(r: ApiResult): string {
   return t('OK ({status}, {ms}ms)', { status: r.status, ms: r.durationMs });
 }
 
+/** Props that make an element that is not a button (or link) work as one, with the mouse and the keyboard. */
+export const press = (fn: () => void, role: 'button' | 'link' = 'button') => ({
+  role, tabIndex: 0, onClick: fn,
+  onKeyDown: (e: ReactKeyboardEvent) => {
+    if (e.target === e.currentTarget && (e.key === 'Enter' || (e.key === ' ' && role === 'button'))) { e.preventDefault(); fn(); }
+  }
+});
+
 // ---------- Modal ----------
+/** Open dialogs, topmost last: only that one reacts to the keyboard. */
+const openModals: symbol[] = [];
+const FOCUSABLE = 'a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), summary, [tabindex="0"]';
+
 export function Modal({ title, onClose, children, wide }: { title: string; onClose: () => void; children: ReactNode; wide?: boolean }) {
+  const box = useRef<HTMLDivElement>(null);
+  const close = useRef(onClose);
+  close.current = onClose;
+  const [opener] = useState(() => document.activeElement as HTMLElement | null);
+  // a drag that selects text and ends outside the dialog must not close it
+  const downOutside = useRef(false);
+
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
+    const me = Symbol('modal');
+    openModals.push(me);
+    if (!box.current?.contains(document.activeElement)) box.current?.focus();
+    const onKey = (e: KeyboardEvent) => {
+      if (openModals[openModals.length - 1] !== me) return;
+      if (e.key === 'Escape') { close.current(); return; }
+      if (e.key !== 'Tab' || !box.current) return;
+      const all = [...box.current.querySelectorAll<HTMLElement>(FOCUSABLE)].filter((x) => x.offsetParent !== null);
+      const at = document.activeElement;
+      const edge = e.shiftKey ? all[0] : all[all.length - 1];
+      if (all.length && (at === edge || at === box.current || !box.current.contains(at))) {
+        e.preventDefault();
+        (e.shiftKey ? all[all.length - 1] : all[0]).focus();
+      }
+    };
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      openModals.splice(openModals.indexOf(me), 1);
+      // back to where the dialog was opened from, unless something else took the focus
+      setTimeout(() => { if (opener?.isConnected && document.activeElement === document.body) opener.focus(); });
+    };
+  }, [opener]);
+
   return (
-    <div className="modal-bg" onClick={onClose}>
-      <div className={`modal${wide ? ' wide' : ''}`} onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true" aria-label={title}>
+    <div className="modal-bg" onMouseDown={(e) => { downOutside.current = e.target === e.currentTarget; }}
+      onClick={(e) => { if (e.target === e.currentTarget && downOutside.current) onClose(); }}>
+      <div ref={box} tabIndex={-1} className={`modal${wide ? ' wide' : ''}`} role="dialog" aria-modal="true" aria-label={title}>
         <button className="x" onClick={onClose} aria-label={t('Close')}>{Icons.close}</button>
         <h2>{title}</h2>
         {children}
@@ -112,10 +152,13 @@ export function ResultBadge({ r }: { r: ApiResult | null }) {
 }
 
 export function Field({ label, children }: { label: string; children: ReactNode }) {
+  const id = useId();
+  const only = Children.count(children) === 1 && isValidElement(children) ? (children as ReactElement<{ id?: string }>) : null;
+  const input = only && typeof only.type === 'string' && ['input', 'select', 'textarea'].includes(only.type) ? only : null;
   return (
     <div className="field">
-      <label>{label}</label>
-      {children}
+      <label htmlFor={input ? input.props.id ?? id : undefined}>{label}</label>
+      {input ? cloneElement(input, { id: input.props.id ?? id }) : children}
     </div>
   );
 }
@@ -176,7 +219,7 @@ export function DataTable({ rows, onRowClick }: { rows: Record<string, unknown>[
           {order.slice(0, limit).map((i) => {
             const r = rows[i];
             return (
-              <tr key={i} onClick={onRowClick ? () => onRowClick(r, i) : undefined} style={onRowClick ? { cursor: 'pointer' } : undefined}>
+              <tr key={i} {...(onRowClick ? { ...press(() => onRowClick(r, i)), role: undefined } : {})} style={onRowClick ? { cursor: 'pointer' } : undefined}>
                 {cols.map((c) => {
                   const v = r[c];
                   return <td key={c} className={numeric.has(c) ? 'num' : undefined} title={fmt(v)}>{v === null ? <span className="null">NULL</span> : fmt(v)}</td>;

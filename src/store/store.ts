@@ -32,7 +32,14 @@ function persist(list: Connection[]) {
 const GATEWAY_KINDS: ServerKind[] = ['postgres', 'mysql', 'mssql', 'sqlite', 'mongodb', 'redis'];
 export const isGatewayKind = (k: ServerKind | undefined): k is GatewayKind => !!k && GATEWAY_KINDS.includes(k);
 
-/** Database a gateway connection opens first, when the user named none. */
+/** The database named in a connection string, or ''. */
+export function uriDatabase(kind: ServerKind, uri: string | undefined): string {
+  if (!uri) return '';
+  const m = kind === 'mssql' ? /(?:^|;)\s*(?:database|initial catalog)\s*=\s*([^;]*)/i.exec(uri) : /^[a-z][a-z0-9+.-]*:\/\/[^/?#]*\/([^?#]*)/i.exec(uri);
+  try { return decodeURIComponent(m?.[1] ?? '').trim(); } catch { return m?.[1] ?? ''; }
+}
+
+/** Database a gateway connection opens first, when the user named none (MySQL: none, the overview lists them). */
 const FALLBACK_DB: Record<GatewayKind, string> = { postgres: 'postgres', mysql: '', mssql: 'master', sqlite: 'main', mongodb: 'test', redis: '0' };
 
 export function normalize(c: Partial<Connection>): Connection {
@@ -40,7 +47,8 @@ export function normalize(c: Partial<Connection>): Connection {
   if (isGatewayKind(kind)) {
     const db: DbParams = { ...(c.db ?? {}) };
     if (db.port !== undefined && !Number(db.port)) delete db.port;
-    const defaultDb = kind === 'sqlite' ? 'main' : (db.database?.trim() || FALLBACK_DB[kind] || 'main');
+    if (uriDatabase(kind, db.uri)) delete db.database; // the connection string names it
+    const defaultDb = kind === 'sqlite' ? 'main' : (db.database?.trim() || uriDatabase(kind, db.uri) || FALLBACK_DB[kind]);
     return {
       id: c.id ?? newId(),
       name: c.name?.trim() || `${db.host || db.file || kind}${db.database ? `/${db.database}` : ''}`,
@@ -126,7 +134,8 @@ export const store = {
   removeDatabase(connId: string, db: string) {
     const c = state.connections.find((x) => x.id === connId);
     if (!c) return;
-    store.upsertConnection({ ...c, databases: c.databases.filter((d) => d !== db) });
+    const databases = c.databases.filter((d) => d !== db);
+    store.upsertConnection({ ...c, databases, defaultDb: c.defaultDb === db ? databases[0] ?? db : c.defaultDb });
   },
   setToken(connId: string, token: string | undefined) {
     const c = state.connections.find((x) => x.id === connId);

@@ -106,7 +106,8 @@ export interface ApiResult<T = unknown> {
   error?: string;
 }
 
-export interface RequestLogEntry extends ApiResult {
+/** A finished request as the log keeps it: no parsed data, long bodies cut, passwords masked. */
+export interface RequestLogEntry extends Omit<ApiResult, 'data'> {
   id: string;
   at: number;
   connectionId: string;
@@ -151,6 +152,11 @@ export interface ColumnInfo {
   refTable?: string;
   refColumn?: string;
   onDelete?: string;
+  /** Computed by the database, so never written: its expression, or '' when that is not known (or for rowversion). */
+  generated?: string;
+  /** MySQL: ON UPDATE expression and comment, which MODIFY COLUMN has to repeat to keep. */
+  onUpdate?: string;
+  comment?: string;
 }
 
 /** Storage of a knoxxr/bangdb table: B+tree (default), memory or timeseries. */
@@ -184,4 +190,6 @@ export interface GoQueryResponse {
   last_insert_id: number;
   truncated: boolean;
   ms: number;
+  /** Something the user should know about the run, e.g. that an open transaction was rolled back. */
+  notice?: string;
 }

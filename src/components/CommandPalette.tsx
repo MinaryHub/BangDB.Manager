@@ -8,6 +8,7 @@ import { SPONSOR_URL, openExternal } from '../appinfo';
 import { getLang, setLang, t, tp, tx, useLang } from '../i18n';
 import { nextTheme, setTheme, useTheme } from '../theme';
 import { checkForUpdates } from '../update';
+import { confirmLeave } from './unsaved';
 import { Icons, KindBadge, KIND_STYLE } from './kinds';
 
 const THEME_NAME = { auto: tx('system'), light: tx('light'), dark: tx('dark') } as const;
@@ -78,7 +79,8 @@ function Palette({ onClose }: { onClose: () => void }) {
 
   const items = useMemo((): Item[] => {
     const out: Item[] = [];
-    const go = (to: string) => () => { nav(to); onClose(); };
+    // the page being left may hold unsaved edits
+    const go = (to: string, state?: unknown) => () => { if (confirmLeave()) { nav(to, { state }); onClose(); } };
     if (conn && db !== undefined) {
       const base = `/c/${conn.id}/db/${encodeURIComponent(db)}`;
       for (const tb of tables ?? []) {
@@ -95,11 +97,11 @@ function Palette({ onClose }: { onClose: () => void }) {
       { id: 'theme', label: t('Theme: {from} → {to}', { from: t(THEME_NAME[theme]), to: t(THEME_NAME[nextTheme(theme)]) }), hint: t('Switch colour theme'), group: t('Settings'), icon: Icons.theme, run: () => setTheme(nextTheme(theme)) },
       // both names, so either "language" or "언어" / "English" / "한국어" finds it
       { id: 'lang', label: getLang() === 'en' ? '한국어로 보기 · Korean' : 'English · 영어로 보기', hint: 'Language · 언어', group: t('Settings'), icon: Icons.globe, run: () => { void setLang(getLang() === 'en' ? 'ko' : 'en'); onClose(); } },
-      { id: 'update', ...L(tx('Check for updates')), group: t('App'), icon: Icons.refresh, run: () => { void checkForUpdates(); nav('/about'); onClose(); } },
+      { id: 'update', ...L(tx('Check for updates')), group: t('App'), icon: Icons.refresh, run: () => { void checkForUpdates(); go('/about')(); } },
       { id: 'versions', ...L(tx("Version history · what's new")), group: t('App'), icon: Icons.history, run: go('/about/versions') },
-      { id: 'bug', ...L(tx('Report a bug')), hint: 'GitHub Issues', group: t('App'), icon: Icons.bug, run: () => { nav('/about', { state: { feedback: 'bug' } }); onClose(); } },
-      { id: 'feature', ...L(tx('Request a feature')), hint: 'GitHub Issues', group: t('App'), icon: Icons.bulb, run: () => { nav('/about', { state: { feedback: 'feature' } }); onClose(); } },
-      { id: 'question', ...L(tx('Ask a question')), hint: 'GitHub Issues', group: t('App'), icon: Icons.help, run: () => { nav('/about', { state: { feedback: 'question' } }); onClose(); } },
+      { id: 'bug', ...L(tx('Report a bug')), hint: 'GitHub Issues', group: t('App'), icon: Icons.bug, run: go('/about', { feedback: 'bug' }) },
+      { id: 'feature', ...L(tx('Request a feature')), hint: 'GitHub Issues', group: t('App'), icon: Icons.bulb, run: go('/about', { feedback: 'feature' }) },
+      { id: 'question', ...L(tx('Ask a question')), hint: 'GitHub Issues', group: t('App'), icon: Icons.help, run: go('/about', { feedback: 'question' }) },
       { id: 'sponsor', ...L(tx('Sponsor development')), hint: 'GitHub Sponsors', group: t('App'), icon: Icons.heart, run: () => { openExternal(SPONSOR_URL); onClose(); } }
     );
     return out;

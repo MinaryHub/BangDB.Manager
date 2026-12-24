@@ -1,16 +1,20 @@
 import { useCallback, useEffect, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { gw, gwDatabases, type DatabaseInfo } from '../api/gateway';
+import { formatJson } from '../api/data';
 import { errorText } from '../api/goapi';
 import type { ApiResult, Connection } from '../api/types';
 import { TopBar } from '../components/Layout';
-import { Field, JsonOut, Modal, useConfirm, usePrompt, useToast } from '../components/ui';
+import { Field, JsonOut, Modal, press, useConfirm, usePrompt, useToast } from '../components/ui';
 import { t, tp, tx } from '../i18n';
 import { useConnection, useDbConnection } from '../store/store';
 
 type KeyType = 'string' | 'hash' | 'list' | 'set' | 'zset' | 'stream';
 interface KeyMeta { key: string; type: string; ttl: number }
-interface KeyValue { key: string; type: KeyType; ttl: number; length: number; value: unknown }
+interface KeyValue { key: string; type: KeyType; ttl: number; length: number; value: unknown; truncated?: boolean }
+
+/** Bytes that are not UTF-8 arrive as U+FFFD: writing such a text back would destroy the value. */
+const isBinary = (v: unknown) => JSON.stringify(v ?? '').includes('\uFFFD');
 
 const redis = <T = unknown>(c: Connection, op: string, body: Record<string, unknown> = {}) => gw<T>(c, `redis/${op}`, body);
 const cmd = (c: Connection, ...args: (string | number)[]) => redis<{ result: unknown }>(c, 'command', { args: args.map(String) });
@@ -68,7 +72,8 @@ function KeysTab({ conn }: { conn: Connection }) {
       c = r.data.cursor;
       if (c === '0' || found.length >= (more ? keys.length + 200 : 200)) break;
     }
-    setKeys(found.sort((a, b) => a.key.localeCompare(b.key)));
+    // SCAN may return a key more than once
+    setKeys([...new Map(found.map((k) => [k.key, k])).values()].sort((a, b) => a.key.localeCompare(b.key)));
     setCursor(c === '0' ? null : c);
     setBusy(false);
   }, [conn, pattern, type, cursor, keys, toast]);
@@ -87,7 +92,7 @@ function KeysTab({ conn }: { conn: Connection }) {
         </div>
         <div className="schema" style={{ maxHeight: '65vh' }}>
           {keys.map((k) => (
-            <div key={k.key} className="colname" style={{ padding: '5px 6px', color: sel === k.key ? 'var(--accent)' : undefined, cursor: 'pointer' }} onClick={() => setSel(k.key)}>
+            <div key={k.key} className="colname" style={{ padding: '5px 6px', color: sel === k.key ? 'var(--accent)' : undefined, cursor: 'pointer' }} {...press(() => setSel(k.key))}>
               <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}><span className="badge" style={{ color: TYPE_COLOR[k.type], borderColor: TYPE_COLOR[k.type], marginRight: 6, fontSize: 10 }}>{k.type}</span>{k.key}</span>
               <span>{ttlText(k.ttl)}</span>
             </div>
@@ -155,7 +160,9 @@ function KeyView({ conn, k, onGone, onRenamed }: { conn: Connection; k: string; 
           <button className="btn sm danger" onClick={async () => { if (await confirm(t('Delete key "{key}"?', { key: k }))) { const r = await cmd(conn, 'DEL', k); if (r.ok) { toast(t('Deleted'), 'ok'); onGone(); } else toast(errorText(r), 'err'); } }}>{t('Delete')}</button>
         </div>
       </div>
-      {v.type === 'string' && <StringEditor value={String(v.value ?? '')} onSave={(s) => run([['SET', k, s, 'KEEPTTL']])} />}
+      {v.type !== 'string' && isBinary(v.value) && <p className="warn small">{t('Some entries hold binary data, shown as � here. Do not edit those: saving would replace their bytes.')}</p>}
+      {v.value === null && <div className="card muted">{t('Values of type {type} cannot be shown here. Use the Command tab.', { type: v.type })}</div>}
+      {v.type === 'string' && <StringEditor key={String(v.value)} locked={isBinary(v.value) ? t('This value holds binary data, so it is read-only here.') : v.truncated ? t('Only the first 1 MB is shown, so the value is read-only here.') : ''} value={String(v.value ?? '')} onSave={(s) => run([['SET', k, s, 'KEEPTTL']])} />}
       {v.type === 'hash' && <PairsEditor rows={(v.value as { field: string; value: string }[]).map((x) => [x.field, x.value])} labels={[t('Field'), t('Value')]} truncated={v.length > (v.value as unknown[]).length}
         onSet={(a, b, old) => run([...(old !== undefined && old !== a ? [['HDEL', k, old]] : []), ['HSET', k, a, b]])} onDel={(a) => run([['HDEL', k, a]], t('Deleted'))} />}
       {v.type === 'zset' && <PairsEditor rows={(v.value as { member: string; score: number }[]).map((x) => [x.member, String(x.score)])} labels={[t('Member'), t('Score')]} truncated={v.length > (v.value as unknown[]).length}
@@ -173,14 +180,15 @@ function KeyView({ conn, k, onGone, onRenamed }: { conn: Connection; k: string; 
   );
 }
 
-function StringEditor({ value, onSave }: { value: string; onSave: (s: string) => Promise<boolean> }) {
+function StringEditor({ value, locked, onSave }: { value: string; locked: string; onSave: (s: string) => Promise<boolean> }) {
   const [text, setText] = useState(value);
   const isJson = (() => { try { const x = JSON.parse(value); return typeof x === 'object' && x !== null; } catch { return false; } })();
   return (
     <div className="card">
-      <textarea className="inp mono" style={{ width: '100%', minHeight: 200 }} value={text} spellCheck={false} onChange={(e) => setText(e.target.value)} />
+      <textarea className="inp mono" style={{ width: '100%', minHeight: 200 }} value={text} readOnly={!!locked} spellCheck={false} onChange={(e) => setText(e.target.value)} />
+      {locked && <p className="warn small">{locked}</p>}
       <div className="row" style={{ marginTop: 6 }}>
-        {isJson && <button className="btn sm ghost" onClick={() => { try { setText(JSON.stringify(JSON.parse(text), null, 2)); } catch { /* keep */ } }}>{t('Format JSON')}</button>}
+        {isJson && !locked && <button className="btn sm ghost" onClick={() => { try { setText(formatJson(text)); } catch { /* keep */ } }}>{t('Format JSON')}</button>}
         <span className="grow" />
         <button className="btn sm" disabled={text === value} onClick={() => setText(value)}>{t('Revert')}</button>
         <button className="btn sm primary" disabled={text === value} onClick={() => onSave(text)}>{t('Save (SET)')}</button>
@@ -269,7 +277,7 @@ function SetEditor({ items, total, onAdd, onDel }: { items: string[]; total: num
         <input className="inp mono grow" placeholder={t('New member')} value={add} onChange={(e) => setAdd(e.target.value)} onKeyDown={async (e) => { if (e.key === 'Enter' && add && await onAdd(add)) setAdd(''); }} />
         <button className="btn sm primary" disabled={!add} onClick={async () => { if (await onAdd(add)) setAdd(''); }}>SADD</button>
       </div>
-      <div className="chips">{items.sort().map((s) => <span key={s} className="chip">{s}<span style={{ color: 'var(--danger)', marginLeft: 4 }} onClick={() => onDel(s)} title="SREM">✕</span></span>)}</div>
+      <div className="chips">{[...items].sort().map((s) => <span key={s} className="chip">{s}<span style={{ color: 'var(--danger)', marginLeft: 4 }} {...press(() => onDel(s))} title="SREM" aria-label={t('Remove {name}', { name: s })}>✕</span></span>)}</div>
       {total > items.length && <p className="warn small">{t('Showing only {n} of {total} members.', { n: items.length, total: total.toLocaleString() })}</p>}
     </div>
   );
@@ -386,7 +394,9 @@ function ConsoleTab({ conn }: { conn: Connection }) {
 
 function InfoTab({ conn }: { conn: Connection }) {
   const [info, setInfo] = useState<Record<string, Record<string, string>> | null>(null);
-  useEffect(() => { gw<Record<string, Record<string, string>>>(conn, 'stats').then((r) => r.ok && setInfo(r.data)); }, [conn]);
+  const [err, setErr] = useState('');
+  useEffect(() => { gw<Record<string, Record<string, string>>>(conn, 'stats').then((r) => { if (r.ok) setInfo(r.data); else setErr(errorText(r)); }); }, [conn]);
+  if (err) return <div className="card danger">{err}</div>;
   if (!info) return <div className="empty">{t('Loading…')}</div>;
   const s = info.server ?? {}, m = info.memory ?? {}, c = info.clients ?? {}, st = info.stats ?? {};
   const hits = Number(st.keyspace_hits), miss = Number(st.keyspace_misses);

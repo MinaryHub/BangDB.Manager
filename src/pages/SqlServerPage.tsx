@@ -6,7 +6,7 @@ import { dumpSql, errorText, goQuery, goRows, goTables } from '../api/goapi';
 import { downloadText } from '../api/data';
 import type { Connection } from '../api/types';
 import { TopBar } from '../components/Layout';
-import { DataTable, JsonOut, Modal, useConfirm, usePrompt, useToast } from '../components/ui';
+import { DataTable, JsonOut, Modal, press, useConfirm, usePrompt, useToast } from '../components/ui';
 import { fmtBytes, kindLabel } from './ConnectionsPage';
 import { ScriptModal } from './GoServerPage';
 import { t } from '../i18n';
@@ -33,6 +33,8 @@ export default function SqlServerPage({ conn }: { conn: Connection }) {
     if (!a.ok) { setErr(errorText(a)); return; }
     setErr('');
     setDbs(a.data.databases);
+    // MySQL connections may name no database: work on the first one instead of none
+    setTarget((t) => t || (a.data.databases.find((x) => !x.system)?.name ?? ''));
     if (b.ok) setStats(b.data);
   }, [conn]);
   useEffect(() => { load(); }, [load]);
@@ -49,7 +51,7 @@ export default function SqlServerPage({ conn }: { conn: Connection }) {
       if (typeof m.sql === 'function') {
         const tl = await goTables(on);
         if (!tl.ok) throw new Error(errorText(tl));
-        stmts = m.sql(tl.data.tables.filter((x) => x.kind === 'table').map((x) => x.name));
+        stmts = m.sql(tl.data.tables.filter((x) => x.kind === 'table').map((x) => x.name), target);
         if (!stmts.length) { toast(t('No tables')); return; }
       } else stmts = [m.sql];
       // one statement per request, outside a transaction: VACUUM, DBCC and CREATE/DROP DATABASE refuse to run inside one
@@ -85,14 +87,14 @@ export default function SqlServerPage({ conn }: { conn: Connection }) {
         <div className="list">
           {shown.map((x) => (
             <div key={x.name} className="item">
-              <div className="grow" style={{ cursor: 'pointer' }} onClick={() => open(x.name)}>
+              <div className="grow" style={{ cursor: 'pointer' }} {...press(() => open(x.name), 'link')}>
                 <div className="title mono">{conn.kind === 'sqlite' ? conn.db?.file : x.name}{x.name === conn.defaultDb && conn.kind !== 'sqlite' && <span className="badge" style={{ marginLeft: 8 }}>{t('Default')}</span>}{x.system && <span className="badge" style={{ marginLeft: 8 }}>{t('System')}</span>}</div>
                 <div className="sub">{fmtBytes(x.size ?? (conn.kind === 'sqlite' ? Number(stats?.size) : undefined)) || ' '}</div>
               </div>
               <button className="btn sm" onClick={() => nav(`/c/${conn.id}/db/${encodeURIComponent(x.name)}/query`)}>SQL</button>
               {d.dropDatabase && !x.system && <button className="btn sm danger" onClick={async () => {
                 if (!(await confirm(t('Drop database "{name}". All tables and data will be lost.', { name: x.name })))) return;
-                const other = conn.db?.database === x.name ? { ...conn, db: { ...conn.db, database: d.id === 'postgres' ? 'postgres' : d.id === 'mssql' ? 'master' : '' } } : conn;
+                const other = conn.defaultDb === x.name ? { ...conn, db: { ...conn.db, database: d.id === 'postgres' ? 'postgres' : d.id === 'mssql' ? 'master' : '' } } : conn;
                 await gw(conn, 'disconnect', { database: x.name }); // the gateway's own sessions would block the DROP
                 const r = await goQuery(other, d.dropDatabase!(x.name), undefined, { mode: 'exec' });
                 if (r.ok) { toast(t('"{name}" deleted', { name: x.name }), 'ok'); load(); } else toast(t('Failed: {error}', { error: errorText(r) }), 'err');

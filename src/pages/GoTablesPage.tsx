@@ -6,7 +6,7 @@ import type { GoTableInfo } from '../api/types';
 import { TopBar } from '../components/Layout';
 import { Icons } from '../components/kinds';
 import { CreateTableModal, CreateViewModal } from '../components/SchemaForms';
-import { DataTable, Modal, useConfirm, useToast } from '../components/ui';
+import { DataTable, Modal, press, useConfirm, useToast } from '../components/ui';
 import { useDbConnection } from '../store/store';
 import { dialectOf, viewSelect } from '../api/dialect';
 import { t, tp } from '../i18n';
@@ -133,7 +133,7 @@ export default function GoTablesPage() {
       <div className="list">
         {shown.map((tb) => (
           <div key={tb.name} className="item">
-            <div className="grow" style={{ cursor: 'pointer' }} onClick={() => nav(`${base}/t/${encodeURIComponent(tb.name)}`)}>
+            <div className="grow" style={{ cursor: 'pointer' }} {...press(() => nav(`${base}/t/${encodeURIComponent(tb.name)}`), 'link')}>
               <div className="title mono">
                 {tb.name}
                 {tb.kind === 'view' && <span className="badge accent" style={{ marginLeft: 8 }}>{t('View')}</span>}

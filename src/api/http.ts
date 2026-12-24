@@ -9,7 +9,13 @@ export interface RawRequest {
   body?: unknown;
   headers?: Record<string, string>;
   timeoutMs?: number;
+  /** Cancels the request (browser and desktop; native HTTP calls run to their end). */
+  signal?: AbortSignal;
 }
+
+const TIMEOUT = 15000;
+/** For statements that may legitimately take minutes: dumps, scripts, VACUUM, console queries. */
+export const LONG_TIMEOUT = 10 * 60 * 1000;
 
 function joinUrl(base: string, path: string): string {
   const b = base.replace(/\/+$/, '');
@@ -90,8 +96,8 @@ export async function rawRequest(conn: Connection, req: RawRequest): Promise<Api
         headers,
         data: bodyText,
         responseType: 'text',
-        connectTimeout: req.timeoutMs ?? 15000,
-        readTimeout: req.timeoutMs ?? 15000
+        connectTimeout: TIMEOUT,
+        readTimeout: req.timeoutMs ?? TIMEOUT
       });
       const text = typeof res.data === 'string' ? res.data : JSON.stringify(res.data);
       return {
@@ -109,7 +115,10 @@ export async function rawRequest(conn: Connection, req: RawRequest): Promise<Api
   }
 
   const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : undefined;
-  const timer = ctrl ? setTimeout(() => ctrl.abort(), req.timeoutMs ?? 15000) : undefined;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), req.timeoutMs ?? TIMEOUT) : undefined;
+  const cancel = () => ctrl?.abort();
+  if (req.signal?.aborted) cancel();
+  req.signal?.addEventListener('abort', cancel);
   try {
     const res = await fetchImpl(url, { method: req.method, headers, body: bodyText, signal: ctrl?.signal });
     const text = await res.text();
@@ -123,9 +132,10 @@ export async function rawRequest(conn: Connection, req: RawRequest): Promise<Api
       durationMs: Date.now() - started
     };
   } catch (e) {
-    return failure(url, req.method, started, e);
+    return failure(url, req.method, started, req.signal?.aborted ? new Error(t('Canceled')) : e);
   } finally {
     if (timer) clearTimeout(timer);
+    req.signal?.removeEventListener('abort', cancel);
   }
 }
 

@@ -7,7 +7,7 @@ import { ejsonText, mongo, parseJson, schemaOf, type CollectionInfo, type Doc, t
 import type { Connection } from '../api/types';
 import { TopBar } from '../components/Layout';
 import { Icons } from '../components/kinds';
-import { DataTable, Field, JsonOut, Modal, useConfirm, usePrompt, useToast } from '../components/ui';
+import { DataTable, Field, JsonOut, Modal, press, useConfirm, usePrompt, useToast } from '../components/ui';
 import { t, tp, tx } from '../i18n';
 import { useConnection } from '../store/store';
 import { fmtBytes } from './ConnectionsPage';
@@ -67,7 +67,7 @@ export function MongoServerPage({ conn }: { conn: Connection }) {
         <div className="list">
           {shown.map((x) => (
             <div key={x.name} className="item">
-              <div className="grow" style={{ cursor: 'pointer' }} onClick={() => nav(`/c/${conn.id}/db/${encodeURIComponent(x.name)}`)}>
+              <div className="grow" style={{ cursor: 'pointer' }} {...press(() => nav(`/c/${conn.id}/db/${encodeURIComponent(x.name)}`), 'link')}>
                 <div className="title mono">{x.name}{x.system && <span className="badge" style={{ marginLeft: 8 }}>{t('System')}</span>}</div>
                 <div className="sub">{fmtBytes(x.size)}</div>
               </div>
@@ -125,7 +125,7 @@ export function MongoDbPage() {
       <div className="list">
         {shown.map((c) => (
           <div key={c.name} className="item">
-            <div className="grow" style={{ cursor: 'pointer' }} onClick={() => nav(`/c/${conn.id}/db/${encodeURIComponent(db)}/t/${encodeURIComponent(c.name)}`)}>
+            <div className="grow" style={{ cursor: 'pointer' }} {...press(() => nav(`/c/${conn.id}/db/${encodeURIComponent(db)}/t/${encodeURIComponent(c.name)}`), 'link')}>
               <div className="title mono">{c.name}{c.type !== 'collection' && <span className="badge accent" style={{ marginLeft: 8 }}>{c.type === 'view' ? t('View') : c.type}</span>}{(c.options as Doc).timeseries ? <span className="badge accent" style={{ marginLeft: 8 }}>{t('Time series')}</span> : null}{(c.options as Doc).capped ? <span className="badge" style={{ marginLeft: 8 }}>capped</span> : null}</div>
               <div className="sub">{c.count === null ? '' : `~${tp(c.count, '{n} document', '{n} documents')}`}</div>
             </div>
@@ -153,7 +153,7 @@ export function MongoDbPage() {
             const r = await mongo(conn, 'command', { database: db, command: c });
             setCmdOut(r.ok ? r.data : { error: errorText(r) });
           }}>{t('Run')}</button>
-          {['{ "dbStats": 1 }', '{ "listCollections": 1, "nameOnly": true }', '{ "currentOp": 1 }', '{ "serverStatus": 1 }', '{ "usersInfo": 1 }'].map((x) => <span key={x} className="chip" onClick={() => setCmd(x)}>{x}</span>)}
+          {['{ "dbStats": 1 }', '{ "listCollections": 1, "nameOnly": true }', '{ "currentOp": 1 }', '{ "serverStatus": 1 }', '{ "usersInfo": 1 }'].map((x) => <span key={x} className="chip" {...press(() => setCmd(x))}>{x}</span>)}
         </div>
         {cmdOut !== null && <div style={{ marginTop: 8 }}><JsonOut value={cmdOut} /></div>}
       </div>
@@ -251,15 +251,26 @@ function DocsTab({ conn, at }: { conn: Connection; at: At }) {
   const [sel, setSel] = useState<Set<number>>(new Set());
   const [edit, setEdit] = useState<{ doc: Doc | null } | null>(null);
 
+  const request = useRef(0);
   const load = useCallback(async () => {
     let f: unknown, s: unknown, p: unknown;
     try { f = parseJson(q.filter, {}); s = parseJson(q.sort, undefined); p = parseJson(q.projection, undefined); } catch (e) { setErr(t('JSON error: {msg}', { msg: (e as Error).message })); return; }
+    const mine = ++request.current;
     setBusy(true);
     const r = await mongo<{ docs: Doc[]; total: number | null }>(conn, 'find', { ...at, filter: f, sort: s, projection: p, skip: q.skip, limit: q.limit });
+    if (mine !== request.current) return; // a newer search is under way
     setBusy(false);
     if (r.ok) { setDocs(r.data.docs); setTotal(r.data.total); setErr(''); setSel(new Set()); } else setErr(errorText(r));
   }, [conn, at.database, at.collection, q]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { load(); }, [load]);
+
+  /** Saving replaces the document, so edit all of it, with exact number types, whatever fields the list shows. */
+  async function openDoc(d: Doc) {
+    if (d._id === undefined) { toast(t('Include _id in the fields to edit a document'), 'err'); return; }
+    const r = await mongo<{ docs: Doc[] }>(conn, 'find', { ...at, filter: { _id: d._id }, limit: 1, count: false, typed: true });
+    if (!r.ok) toast(errorText(r), 'err');
+    else if (!r.data.docs.length) { toast(t('This document no longer exists'), 'err'); load(); } else setEdit({ doc: r.data.docs[0] });
+  }
 
   const cols = useMemo(() => { const s = new Set<string>(); docs.forEach((d) => Object.keys(d).forEach((k) => s.add(k))); return [...s]; }, [docs]);
   const apply = () => setQ({ ...q, filter, sort, projection, skip: 0 });
@@ -276,7 +287,9 @@ function DocsTab({ conn, at }: { conn: Connection; at: At }) {
         <button className="btn sm primary" onClick={() => setEdit({ doc: null })}>{t('+ Add document')}</button>
         {sel.size > 0 && <button className="btn sm danger" onClick={async () => {
           if (!(await confirm(tp(sel.size, 'Delete {n} selected document?', 'Delete {n} selected documents?')))) return;
-          const r = await mongo<{ deleted: number }>(conn, 'delete', { ...at, ids: [...sel].map((i) => docs[i]._id) });
+          const ids = [...sel].map((i) => docs[i]._id);
+          if (ids.some((x) => x === undefined)) { toast(t('Include _id in the fields to delete documents'), 'err'); return; }
+          const r = await mongo<{ deleted: number }>(conn, 'delete', { ...at, ids });
           if (r.ok) { toast(tp(r.data.deleted, 'Deleted {n} document', 'Deleted {n} documents'), 'ok'); load(); } else toast(errorText(r), 'err');
         }}>{t('Delete selected ({n})', { n: sel.size })}</button>}
         <label className="check" style={{ margin: 0 }}><input type="checkbox" checked={asJson} onChange={(e) => setAsJson(e.target.checked)} /> {t('JSON view')}</label>
@@ -301,9 +314,9 @@ function DocsTab({ conn, at }: { conn: Connection; at: At }) {
                 <tr key={i} className={sel.has(i) ? 'sel' : ''}>
                   <td className="lead">
                     <input type="checkbox" checked={sel.has(i)} onChange={() => setSel((s) => { const n = new Set(s); if (n.has(i)) n.delete(i); else n.add(i); return n; })} />
-                    <button className="rowbtn" title={t('Edit')} onClick={() => setEdit({ doc: d })}>✎</button>
+                    <button className="rowbtn" title={t('Edit')} aria-label={t('Edit')} onClick={() => openDoc(d)}>✎</button>
                   </td>
-                  {cols.map((c) => <td key={c} className="cell ro" title={ejsonText(d[c])} onDoubleClick={() => setEdit({ doc: d })}>{d[c] === undefined ? '' : d[c] === null ? <span className="null">null</span> : ejsonText(d[c])}</td>)}
+                  {cols.map((c) => <td key={c} className="cell ro" title={ejsonText(d[c])} onDoubleClick={() => openDoc(d)}>{d[c] === undefined ? '' : d[c] === null ? <span className="null">null</span> : ejsonText(d[c])}</td>)}
                 </tr>
               ))}
             </tbody>
@@ -315,10 +328,9 @@ function DocsTab({ conn, at }: { conn: Connection; at: At }) {
       {edit && (
         <DocEditor doc={edit.doc} onClose={() => setEdit(null)}
           onSave={async (doc) => {
-            const r = edit.doc
-              ? await mongo<{ matched: number }>(conn, 'replace', { ...at, id: edit.doc._id, doc })
-              : await mongo(conn, 'insert', { ...at, docs: [doc] });
+            const r = await mongo<{ matched?: number }>(conn, edit.doc ? 'replace' : 'insert', edit.doc ? { ...at, id: edit.doc._id, doc } : { ...at, docs: [doc] });
             if (!r.ok) { toast(errorText(r), 'err'); return false; }
+            if (r.data.matched === 0) { toast(t('Not saved: this document no longer exists'), 'err'); return false; }
             toast(edit.doc ? t('Saved') : t('Added'), 'ok'); load(); return true;
           }}
           onDelete={edit.doc ? async () => {
@@ -380,7 +392,7 @@ function AggregateTab({ conn, at }: { conn: Connection; at: At }) {
   }
   return (
     <>
-      <div className="row wrap" style={{ marginBottom: 6 }}>{PIPELINES.map(([l, p]) => <span key={l} className="chip" onClick={() => setText(p)}>{t(l)}</span>)}</div>
+      <div className="row wrap" style={{ marginBottom: 6 }}>{PIPELINES.map(([l, p]) => <span key={l} className="chip" {...press(() => setText(p))}>{t(l)}</span>)}</div>
       <textarea className="inp mono" style={{ width: '100%', minHeight: 200 }} value={text} spellCheck={false} onChange={(e) => setText(e.target.value)}
         onKeyDown={(e) => { if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); run(); } }} />
       <div className="toolbar" style={{ marginTop: 6 }}>
@@ -453,7 +465,11 @@ function IndexesTab({ conn, at }: { conn: Connection; at: At }) {
 
 function SchemaTab({ conn, at }: { conn: Connection; at: At }) {
   const [docs, setDocs] = useState<Doc[] | null>(null);
-  useEffect(() => { mongo<{ docs: Doc[] }>(conn, 'aggregate', { ...at, pipeline: [{ $sample: { size: 200 } }] }).then((r) => r.ok && setDocs(r.data.docs)); }, [conn, at.database, at.collection]); // eslint-disable-line react-hooks/exhaustive-deps
+  const [err, setErr] = useState('');
+  useEffect(() => {
+    mongo<{ docs: Doc[] }>(conn, 'aggregate', { ...at, pipeline: [{ $sample: { size: 200 } }] }).then((r) => { if (r.ok) setDocs(r.data.docs); else setErr(errorText(r)); });
+  }, [conn, at.database, at.collection]); // eslint-disable-line react-hooks/exhaustive-deps
+  if (err) return <div className="card danger">{err}</div>;
   if (!docs) return <div className="empty">{t('Sampling documents…')}</div>;
   const s = schemaOf(docs);
   return (
@@ -515,15 +531,16 @@ function TransferTab({ conn, at }: { conn: Connection; at: At }) {
             try { docs = parseDocuments(text); } catch (e) { toast(t('Parse error: {msg}', { msg: (e as Error).message }), 'err'); return; }
             stop.current = false;
             let n = 0;
+            let failed = false;
             for (let i = 0; i < docs.length; i += 500) {
               if (stop.current) break;
               setBusy(`${i}/${docs.length}`);
               const r = await mongo<{ inserted: number }>(conn, 'insert', { ...at, docs: docs.slice(i, i + 500) });
-              if (!r.ok) { toast(t('Failed from item {n}: {error}', { n: i + 1, error: errorText(r) }), 'err'); break; }
+              if (!r.ok) { toast(t('Failed in items {from}–{to} ({n} imported before): {error}', { from: i + 1, to: Math.min(i + 500, docs.length), n, error: errorText(r) }), 'err'); failed = true; break; }
               n += r.data.inserted;
             }
             setBusy('');
-            toast(t('{n} imported', { n }), 'ok');
+            if (!failed) toast(t('{n} imported', { n }), 'ok');
           }}>{t('Import')}</button>
           {busy && <button className="btn" onClick={() => { stop.current = true; }}>{t('Stop')}</button>}
         </div>
